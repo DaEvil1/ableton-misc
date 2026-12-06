@@ -49,6 +49,7 @@ class FirstLoop(ControlSurface):
         self._poll_failed = False
         self._status_written = (None, 0.0)
         self._restart_needed = False
+        self._last_press = None  # the last pad Live got from the MPD218, for the panel
         # the pad layout, channel and trigger type in self._cfg stay as Live
         # started with them; everything else follows settings.json
         self._settings_mtime = S.mtime(S.SETTINGS_PATH)
@@ -65,10 +66,11 @@ class FirstLoop(ControlSurface):
                     listener = self._section_launcher(self._section_pads.index(int(pad)) + 1)
                 else:
                     listener = actions[role]
-                for number in _pad(int(pad)):
+                for bank, number in enumerate(_pad(int(pad))):
                     button = ButtonElement(True, msg_type, self._cfg['channel'] - 1, number)
-                    button.add_value_listener(listener)
-                    self._buttons.append((button, listener))
+                    counted = self._counted(int(pad), 'ABC'[bank], listener)
+                    button.add_value_listener(counted)
+                    self._buttons.append((button, counted))
         self._say('ready (%s)' % self._layout_text())
         self._report_problems()
         self._schedule_poll()
@@ -114,6 +116,21 @@ class FirstLoop(ControlSurface):
             self.log_message('FirstLoop settings: ' + p)
         self._say('settings.json: %s%s' % (self._problems[0],
                   ' (and %d more in Log.txt)' % (len(self._problems) - 1) if len(self._problems) > 1 else ''))
+
+    def _counted(self, pad, bank, listener):
+        # note the press for the panel, and update the status right away
+        # instead of at the next poll, so the panel can flash the pad
+        def pressed(value):
+            if value:
+                count = self._last_press['count'] + 1 if self._last_press else 1
+                self._last_press = {'pad': pad, 'bank': bank, 'count': count}
+            listener(value)
+            if value:
+                try:
+                    self._write_status()
+                except Exception:
+                    pass        # the poll reports it
+        return pressed
 
     # ------------------------------------------- settings file and status --
     def _schedule_poll(self):
@@ -175,6 +192,7 @@ class FirstLoop(ControlSurface):
             'restart_needed': self._restart_needed,
             'problems': list(self._problems),
             'message': self._message,
+            'press': self._last_press,
         }
 
     def _write_status(self):

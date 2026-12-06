@@ -363,6 +363,20 @@ def test_status_file_follows_what_happens():
     assert status(fl)['running'] is False
 
 
+def test_presses_reach_the_status_at_once():
+    song, fl = setup()
+    assert status(fl)['press'] is None
+    BE.REG[35 + 3 + 16].l(100)              # pad 3 on bank B: no section yet
+    BE.REG[35 + 3 + 16].l(0)                # releasing it is not a press
+    with open(S.STATUS_PATH) as f:          # written by the press, before any poll
+        st = json.load(f)
+    assert st['press'] == {'pad': 3, 'bank': 'B', 'count': 1}
+    assert 'no section 3 yet' in st['message']
+    press(fl, song, 16, song.tracks[0])
+    st = status(fl)
+    assert st['press'] == {'pad': 16, 'bank': 'A', 'count': 2} and st['state'] == 'recording_first'
+
+
 def test_names_in_live():
     song, fl = setup()
     drums, mic, _ = song.tracks

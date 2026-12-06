@@ -76,6 +76,13 @@ The panel (settings and what FirstLoop is doing)
   the pad layout, MIDI channel and trigger type need a Live restart, and
   the panel says so. Close the tab and the panel stops a minute later.
   It needs nothing but Python 3, and Live doesn't need it to run.
+  A pad flashes, with its bank letter, when Live gets a press from it, so
+  you can see whether a pad reaches Live at all. Pads with no job aren't
+  listened to, so they never flash.
+  Start at login: python firstloop\panel.py --autostart on (or off). It
+  then always answers on http://localhost:8218 (about 14 MB of memory,
+  next to no CPU); bookmark that. After changing panel.py, log out and in
+  (or end pythonw in Task Manager and run it again).
 
 Settings (defaults in settings.py; your changes in settings.json)
   bars 4, tempo range 80-160, move bar 1 on, cancel under 1 s, new track

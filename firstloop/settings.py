@@ -11,6 +11,7 @@
 import json
 import os
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(HERE, 'settings.json')
@@ -159,7 +160,16 @@ def write_json(path, data):
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    # Windows refuses to replace a file another program is reading right
+    # then (the panel, several times a second); that only lasts a moment
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.003)
 
 
 def mtime(path):

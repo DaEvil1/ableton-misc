@@ -5,6 +5,10 @@ Start it with:   pythonw firstloop\\panel.py     (no window; or python for a con
 It opens http://localhost:8218 in your browser. Close the tab and the
 panel stops by itself a minute later.
 
+Or have Windows start it at login, so http://localhost:8218 always works
+(about 14 MB of memory, next to no CPU):
+                 python firstloop\\panel.py --autostart on     (off removes it)
+
 It runs next to Live, not inside it: FirstLoop writes a small status file
 that this panel reads, and the panel writes settings.json, which FirstLoop
 reloads within a second. Pad layout, MIDI channel and trigger type only
@@ -13,6 +17,7 @@ change when Live restarts. Only plain Python 3 is needed.
 import argparse
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +32,8 @@ PORT = 8218
 STALE_SECONDS = 10.0       # FirstLoop rewrites the status every 3 s while Live runs
 IDLE_EXIT_SECONDS = 60.0   # the page asks several times a second; quiet this long = tab closed
 PAGE = os.path.join(HERE, 'panel.html')
+STARTUP_LINK = os.path.join(os.environ.get('APPDATA', ''), 'Microsoft', 'Windows', 'Start Menu',
+                            'Programs', 'Startup', 'FirstLoop panel.lnk')
 
 
 def read_status(path):
@@ -122,6 +129,33 @@ class PanelServer(ThreadingHTTPServer):
         }
 
 
+def set_autostart(on, port=PORT):
+    """Add or remove a shortcut in the Windows Startup folder that runs the
+    panel at login without a window and without opening the browser."""
+    if not on:
+        if os.path.exists(STARTUP_LINK):
+            os.remove(STARTUP_LINK)
+            return 'Removed %s. A panel already running keeps running until you log out.' % STARTUP_LINK
+        return 'There was no autostart shortcut.'
+    pythonw = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
+    if not os.path.exists(pythonw):
+        pythonw = sys.executable
+    args = '"%s" --stay --no-browser' % os.path.abspath(__file__)
+    if port != PORT:
+        args += ' --port %d' % port
+    # values go in through the environment, so no quoting trouble in PowerShell
+    script = ('$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:FL_LINK); '
+              '$s.TargetPath = $env:FL_TARGET; $s.Arguments = $env:FL_ARGS; '
+              '$s.WorkingDirectory = $env:FL_DIR; $s.WindowStyle = 7; '
+              "$s.Description = 'FirstLoop panel on http://localhost:' + $env:FL_PORT; $s.Save()")
+    env = dict(os.environ, FL_LINK=STARTUP_LINK, FL_TARGET=pythonw, FL_ARGS=args,
+               FL_DIR=HERE, FL_PORT=str(port))
+    subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                   env=env, check=True)
+    os.startfile(STARTUP_LINK)          # and start it now
+    return 'Added %s: the panel now runs from login on http://localhost:%d' % (STARTUP_LINK, port)
+
+
 def main():
     ap = argparse.ArgumentParser(description='FirstLoop panel')
     ap.add_argument('--port', type=int, default=PORT)
@@ -129,7 +163,12 @@ def main():
     ap.add_argument('--status', help="FirstLoop's status file (default: %s)" % S.STATUS_PATH)
     ap.add_argument('--no-browser', action='store_true', help="don't open the page")
     ap.add_argument('--stay', action='store_true', help="keep running after the tab is closed")
+    ap.add_argument('--autostart', choices=('on', 'off'),
+                    help='start the panel at Windows login (in the background), or stop doing so')
     args = ap.parse_args()
+    if args.autostart:
+        print(set_autostart(args.autostart == 'on', args.port))
+        return
     url = 'http://localhost:%d/' % args.port
     try:
         server = PanelServer(args.port, args.settings, args.status)
