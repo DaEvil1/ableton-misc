@@ -1,0 +1,272 @@
+"""Tests for firstloop/ against a small simulated Live (tests/mock).
+
+Run from the repo root with any Python 3:
+    python tests/test_firstloop.py
+
+The mock's schedule_message calls callbacks the way Live does (no argument
+when the parameter is None); the first real-Live bug came from not doing so.
+"""
+import copy
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, 'mock'))
+import _Framework.ButtonElement as BE  # noqa: E402
+
+spec = importlib.util.spec_from_file_location(
+    'FirstLoop', os.path.join(HERE, '..', 'firstloop', '__init__.py'))
+FL = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(FL)
+
+
+# ------------------------------------------------------------ simulated Live --
+class Note:
+    def __init__(self, t, d):
+        self.start_time, self.duration = t, d
+
+
+class Clip:
+    is_midi_clip = True
+
+    def __init__(self):
+        self.is_recording = True
+        self.notes = [Note(0, .5)]
+        self.loop_start = self.loop_end = self.start_marker = self.end_marker = 0
+        self.looping = False
+        self.playing = True
+
+    def get_notes_extended(self, *a):
+        return list(self.notes)
+
+    def apply_note_modifications(self, notes):
+        self.notes = notes
+
+    def fire(self):
+        self.playing = True
+
+
+class Slot:
+    def __init__(self, song):
+        self.song, self.clip = song, None
+
+    @property
+    def has_clip(self):
+        return self.clip is not None
+
+    def fire(self):
+        if self.clip is None:
+            self.clip = Clip()
+            self.t0 = self.song.current_song_time
+            self.song.is_playing = True
+        elif self.clip.is_recording:
+            self.clip.loop_end = self.clip.end_marker = self.song.current_song_time - self.t0
+        else:
+            self.clip.playing = True
+
+    def stop(self):
+        if self.clip:
+            self.clip.is_recording = self.clip.playing = False
+
+    def delete_clip(self):
+        self.clip = None
+
+
+class Track:
+    can_be_armed = True
+
+    def __init__(self, name, song):
+        self.name, self.arm = name, False
+        self.clip_slots = [Slot(song) for _ in range(4)]
+        self.arrangement_clips = ['arr1', 'arr2']
+
+    @property
+    def playing_slot_index(self):
+        for i, s in enumerate(self.clip_slots):
+            if s.clip and s.clip.playing:
+                return i
+        return -1
+
+    def delete_clip(self, clip):
+        self.arrangement_clips.remove(clip)
+
+
+class Scene:
+    def __init__(self, name):
+        self.name, self.fired = name, 0
+
+    def fire(self):
+        self.fired += 1
+
+
+class Song:
+    signature_numerator = signature_denominator = 4
+
+    def __init__(self, tempo=125.0):
+        self.clip_trigger_quantization = 'q_bar'
+        self.midi_recording_quantization = 'rec_q_sixtenth'
+        self.tempo, self.current_song_time, self.is_playing = tempo, 100.0, True
+        self.tracks = [Track(n, self) for n in ('Drums - Organic', 'Mic - Clean', 'S61 - Keys')]
+        self.scenes = [Scene(str(i)) for i in range(4)]
+        self.view = type('View', (), {})()
+        self.view.selected_track, self.view.selected_scene = self.tracks[0], self.scenes[0]
+
+    def duplicate_track(self, i):
+        src = self.tracks[i]
+        t = Track(src.name, self)
+        t.arm = src.arm
+        for a, b in zip(src.clip_slots, t.clip_slots):
+            if a.clip:
+                b.clip = copy.copy(a.clip)
+        t.arrangement_clips = list(src.arrangement_clips)
+        self.tracks.insert(i + 1, t)
+
+    def capture_and_insert_scene(self):
+        i = self.scenes.index(self.view.selected_scene)
+        scene = Scene('')
+        self.scenes.insert(i + 1, scene)
+        self.view.selected_scene = scene
+
+
+class Instance:
+    def __init__(self, song):
+        self.song = song
+
+
+def setup(tempo=125.0):
+    BE.REG.clear()
+    song = Song(tempo)
+    fl = FL.create_instance(Instance(song))
+    return song, fl
+
+
+def press(fl, song, pad, track=None):
+    if track is not None:
+        song.view.selected_track = track
+    BE.REG[35 + pad].l(100)
+    return fl.msgs[-1]
+
+
+def play(song, secs):
+    song.current_song_time += secs * song.tempo / 60
+
+
+def settle(fl, song):
+    for t in song.tracks:
+        for s in t.clip_slots:
+            if s.clip:
+                s.clip.is_recording = False
+    fl.run_scheduled()
+
+
+# --------------------------------------------------------------------- tests --
+def test_first_loop_sets_tempo_and_fits_notes():
+    song, fl = setup(tempo=530.9)
+    drums = song.tracks[0]
+    press(fl, song, 16, drums)
+    assert song.clip_trigger_quantization == 'q_no_q'
+    play(song, 8.0)
+    slot = drums.clip_slots[0]
+    slot.clip.notes = [Note(0, .5), Note(530.9 / 60 * 2, .5), Note(530.9 / 60 * 7.9, .2)]
+    press(fl, song, 16)
+    settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6
+    assert [round(n.start_time, 3) for n in slot.clip.notes] == [0.0, 4.0, 15.8]
+    assert slot.clip.loop_end == 16.0 and slot.clip.looping
+    assert (song.clip_trigger_quantization, song.midi_recording_quantization) == ('q_bar', 'rec_q_sixtenth')
+    assert fl._take is None
+
+
+def test_bar_count_adapts_to_bpm_range():
+    _, fl = setup()
+    assert fl._fit(4.0) == (2, 120.0)
+    assert fl._fit(8.0) == (4, 120.0)
+    assert fl._fit(20.0) == (8, 96.0)
+
+
+def test_later_loops_keep_tempo_and_quantization():
+    song, fl = setup()
+    drums, mic, keys = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    press(fl, song, 16, keys)
+    assert song.clip_trigger_quantization == 'q_bar'
+    play(song, 5.3); press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6
+    assert keys.clip_slots[0].has_clip
+
+
+def test_cancel_and_redo():
+    song, fl = setup()
+    keys = song.tracks[2]
+    press(fl, song, 16, song.tracks[0]); play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert press(fl, song, 16, keys).endswith('tempo stays 120.00)')
+    assert press(fl, song, 16) == 'FirstLoop: cancelled'
+    settle(fl, song)
+    assert not any(s.has_clip for s in keys.clip_slots)
+    press(fl, song, 16, keys)
+    first = fl._take['slot']
+    play(song, 2)
+    press(fl, song, 15)                     # redo while recording
+    settle(fl, song)
+    assert not first.has_clip and fl._take is not None and len(song.tracks) == 3
+
+
+def test_deleting_the_first_loop_lets_any_track_set_the_tempo():
+    song, fl = setup()
+    drums, _, keys = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    slot, clip = fl._first
+    slot.clip = Clip()                      # a different clip in the same slot
+    assert not fl._first_exists()
+    slot.clip = clip
+    assert fl._first_exists()
+    drums.clip_slots[0].clip = None         # deleted by hand
+    assert 'first loop' in press(fl, song, 16, keys)
+    play(song, 7); press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - 4 * 4 * 60 / 7.0) < 1e-6
+
+
+def test_layer_gets_a_new_track():
+    song, fl = setup()
+    drums, mic, _ = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    press(fl, song, 16, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
+    assert len(song.tracks) == 3            # mic wasn't playing yet: no copy
+    press(fl, song, 16, mic)
+    copy_track = song.tracks[2]
+    assert len(song.tracks) == 4 and song.view.selected_track is copy_track
+    assert not mic.arm and copy_track.arrangement_clips == []
+    assert sum(1 for s in copy_track.clip_slots if s.has_clip) == 1   # only the new take
+    play(song, 4); press(fl, song, 16); settle(fl, song)
+    press(fl, song, 15); play(song, 4); press(fl, song, 16); settle(fl, song)
+    assert len(song.tracks) == 4            # redo stays on the copy
+
+
+def test_sections_keep_their_pads():
+    song, fl = setup()
+    assert 'no section 3 yet' in press(fl, song, 3)
+    press(fl, song, 13); press(fl, song, 13)
+    s1, s2 = fl._sections[:2]
+    assert (s1.name, s2.name) == ('Section 1', 'Section 2')
+    press(fl, song, 2)
+    assert s2.fired == 1
+    song.scenes.remove(s1)
+    assert 'no section 1 yet' in press(fl, song, 1)
+    press(fl, song, 2)
+    assert s2.fired == 2
+    press(fl, song, 13)
+    assert fl._sections[0].name == 'Section 1' and fl._sections[1] is s2
+
+
+def test_pads_work_on_every_bank():
+    setup()
+    assert sorted(BE.REG) == sorted(n + o for n in [36 + i for i in range(8)] + [48, 50, 51] for o in (0, 16, 32))
+
+
+if __name__ == '__main__':
+    tests = [f for name, f in sorted(globals().items()) if name.startswith('test_')]
+    for t in tests:
+        t()
+        print('ok  ', t.__name__)
+    print('%d tests passed' % len(tests))
