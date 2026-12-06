@@ -65,7 +65,7 @@ Test it outside a jam first
   Log.txt; just ask Claude to look. Tests: python tests/test_firstloop.py
   from the repo root.
 
-Settings (top of __init__.py; restart Live after changing)
+Settings (top of FirstLoop.py; restart Live after changing)
   BARS = 4, BPM_RANGE = (80, 160), ALIGN_GRID = True,
   CANCEL_UNDER_SECONDS = 1.0, NEW_TRACK_FOR_LAYERS = True, and the pad layout.
 

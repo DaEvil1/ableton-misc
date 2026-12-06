@@ -7,18 +7,15 @@ The mock's schedule_message calls callbacks the way Live does (no argument
 when the parameter is None); the first real-Live bug came from not doing so.
 """
 import copy
-import importlib.util
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'mock'))
+sys.path.insert(1, os.path.dirname(HERE))
 import _Framework.ButtonElement as BE  # noqa: E402
-
-spec = importlib.util.spec_from_file_location(
-    'FirstLoop', os.path.join(HERE, '..', 'firstloop', '__init__.py'))
-FL = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(FL)
+import firstloop  # noqa: E402,F401  the package Live loads
+import firstloop.FirstLoop as FL  # noqa: E402
 
 
 # ------------------------------------------------------------ simulated Live --
