@@ -168,6 +168,8 @@
         <label class="switch"><input type="checkbox" id="new_track_for_layers"><span></span></label></div>
       <div class="field"><label>Mark things in Live<small>&starf; on the tempo-setting clip, numbered layer tracks</small></label>
         <label class="switch"><input type="checkbox" id="name_in_live"><span></span></label></div>
+      <div class="field"><label>Open this panel when Live starts<small>It closes again when Live closes</small></label>
+        <label class="switch"><input type="checkbox" id="open_panel_with_live"><span></span></label></div>
 
       <div class="group">MIDI &middot; used after Live restarts</div>
       <div class="field"><label>Channel</label><select id="channel"></select></div>
@@ -194,12 +196,13 @@ const ROLES = [['loop', 'Loop', '--loop'], ['redo', 'Redo', '--redo'],
                ['save_section', 'Save section', '--save'], ['section', 'Section', '--sec-on'],
                [null, 'Nothing', '--none']];
 const NUMBER_FIELDS = ['bars', 'bpm_min', 'bpm_max', 'cancel_under_seconds'];
-const BOOL_FIELDS = ['align_grid', 'new_track_for_layers', 'name_in_live'];
+const BOOL_FIELDS = ['align_grid', 'new_track_for_layers', 'name_in_live', 'open_panel_with_live'];
 
 let server = null;      // last /api/state
 let saved = null;       // settings as saved in settings.json
 let draft = null;       // settings as edited here
 let connected = true;
+let closingSeen = false; // the panel said it is closing because Live closed
 
 const $ = id => document.getElementById(id);
 const copy = o => JSON.parse(JSON.stringify(o));
@@ -316,8 +319,10 @@ function renderPads() {
 function renderLive() {
   const live = $('live'), st = server.status;
   const running = server.live === 'running';
-  live.classList.toggle('running', running && connected);
-  if (!connected) $('liveText').textContent = 'The panel stopped. Start panel.py again.';
+  live.classList.toggle('running', running && connected && !server.closing);
+  if (server.closing || (!connected && closingSeen))
+    $('liveText').textContent = 'Live closed, so the panel stopped. The FirstLoop shortcut opens it again.';
+  else if (!connected) $('liveText').textContent = 'The panel stopped. The FirstLoop shortcut starts it again.';
   else if (running) $('liveText').textContent = 'Running in Live';
   else if (server.live === 'stopped') $('liveText').textContent = 'FirstLoop is not running (Live closed, or the control surface is off)';
   else $('liveText').textContent = 'No word from FirstLoop. Is Live open with FirstLoop as a control surface?';
@@ -379,10 +384,15 @@ async function poll() {
     else renderForm(false);
     renderLive();
     renderPress();
+    if (server.closing && !closingSeen) {
+      closingSeen = true;
+      // works in the panel's own window; a normal browser tab stays open with the message
+      if (!dirty()) setTimeout(() => window.close(), 600);
+    }
   } catch (e) {
     connected = false;
     if (server) renderLive();
-    else $('liveText').textContent = 'The panel server is not running. Start panel.py.';
+    else $('liveText').textContent = 'The panel is not running. The FirstLoop shortcut starts it.';
   }
   setTimeout(poll, 250);
 }
@@ -399,7 +409,7 @@ async function save() {
     showProblems([]); renderForm(); renderLive();
     toast(restart ? 'Saved. Restart Live to use the new pad layout or MIDI settings.' : 'Saved. Live uses it within a second.');
   } catch (e) {
-    showProblems(['The panel server is not running. Start panel.py and save again.']);
+    showProblems(['The panel stopped. Start it with the FirstLoop shortcut and save again.']);
   }
 }
 

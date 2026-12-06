@@ -81,10 +81,15 @@ The panel (settings and what FirstLoop is doing)
   A pad flashes, with its bank letter, when Live gets a press from it, so
   you can see whether a pad reaches Live at all. Pads with no job aren't
   listened to, so they never flash.
-  Start at login: python firstloop\panel.py --autostart on (or off). It
-  then always answers on http://localhost:8218 (about 14 MB of memory,
-  next to no CPU); bookmark that. After changing panel.py, log out and in
-  (or end pythonw in Task Manager and run it again).
+  With Live: FirstLoop opens the panel about 3 s after Live starts, and the
+  panel (and its window) closes when Live closes. Turn this off with "Open
+  this panel when Live starts". You can still open it any time with the
+  shortcut and close it by closing its window; opened that way without
+  Live, it stops a minute after its window closes. The panel itself is
+  small: about 14 MB of memory and next to no CPU.
+  The panel is started with pythonw.exe (or python.exe) found on PATH,
+  since Live's own Python has none; if that fails, Live's status bar says
+  so and Log.txt has the details.
   Shortcuts: python firstloop\panel.py --shortcuts on (or off) puts
   FirstLoop, with its icon, on the Desktop and in the Start menu (All
   apps). Windows doesn't let programs pin to the taskbar: right-click

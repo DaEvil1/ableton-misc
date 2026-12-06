@@ -141,9 +141,14 @@ def setup(tempo=125.0, settings=None):
     S.STATUS_PATH = os.path.join(tmp, 'status', 'status.json')
     if settings is not None:
         write_settings(settings)
+    LAUNCHES.clear()
+    FL._launch_panel = LAUNCHES.append      # never start a real panel from the tests
     song = Song(tempo)
     fl = FL.create_instance(Instance(song))
     return song, fl
+
+
+LAUNCHES = []
 
 
 def press(fl, song, pad, track=None):
@@ -375,6 +380,35 @@ def test_presses_reach_the_status_at_once():
     press(fl, song, 16, song.tracks[0])
     st = status(fl)
     assert st['press'] == {'pad': 16, 'bank': 'A', 'count': 2} and st['state'] == 'recording_first'
+
+
+def test_panel_opens_once_when_live_starts():
+    song, fl = setup()
+    for _ in range(FL.PANEL_DELAY_POLLS - 1):
+        fl.run_polls()
+    assert LAUNCHES == []
+    for _ in range(20):
+        fl.run_polls()
+    assert LAUNCHES == [os.getpid()]          # Live's process, so it closes with Live
+
+
+def test_panel_can_be_left_closed():
+    song, fl = setup(settings={'open_panel_with_live': False})
+    for _ in range(20):
+        fl.run_polls()
+    assert LAUNCHES == []
+
+
+def test_panel_that_cannot_start_is_reported():
+    song, fl = setup()
+
+    def fail(pid):
+        raise OSError('no pythonw.exe or python.exe on PATH')
+    FL._launch_panel = fail
+    for _ in range(FL.PANEL_DELAY_POLLS):
+        fl.run_polls()
+    assert 'could not open the panel' in fl.msgs[-1]
+    assert status(fl)['running']                # the poll goes on
 
 
 def test_names_in_live():

@@ -11,6 +11,7 @@
 # and shows what FirstLoop is doing.
 
 import math
+import os
 import re
 import time
 import traceback
@@ -29,6 +30,7 @@ def _pad(n):
 POLL_TICKS = 5             # check settings.json and update the status about twice a second
 STATUS_HEARTBEAT = 3.0     # seconds; the status is rewritten at least this often
 FIRST_LOOP_COLOR = 0xFFC800  # Live picks the nearest colour in its palette
+PANEL_DELAY_POLLS = 6      # open the panel about 3 s after Live loads FirstLoop
 
 
 def create_instance(c_instance):
@@ -50,6 +52,7 @@ class FirstLoop(ControlSurface):
         self._status_written = (None, 0.0)
         self._restart_needed = False
         self._last_press = None  # the last pad Live got from the MPD218, for the panel
+        self._polls = 0
         # the pad layout, channel and trigger type in self._cfg stay as Live
         # started with them; everything else follows settings.json
         self._settings_mtime = S.mtime(S.SETTINGS_PATH)
@@ -139,6 +142,9 @@ class FirstLoop(ControlSurface):
         def poll(*_ignored):
             if not self._polling:
                 return
+            self._polls += 1
+            if self._polls == PANEL_DELAY_POLLS and self._cfg['open_panel_with_live']:
+                self._open_panel()
             for step in (self._check_settings, self._write_status):
                 try:
                     step()
@@ -148,6 +154,13 @@ class FirstLoop(ControlSurface):
                         self.log_message(traceback.format_exc())
             self.schedule_message(POLL_TICKS, poll)
         self.schedule_message(POLL_TICKS, poll)
+
+    def _open_panel(self):
+        try:
+            _launch_panel(os.getpid())      # Live's own process: the panel closes with it
+        except Exception:
+            self.log_message(traceback.format_exc())
+            self._say('could not open the panel (details in Log.txt); start it with the FirstLoop shortcut')
 
     def _check_settings(self):
         m = S.mtime(S.SETTINGS_PATH)
@@ -585,6 +598,20 @@ class FirstLoop(ControlSurface):
             # fall back: play the recording at its own speed
             clip.warping = False
             self._say('audio loop left unwarped (warp markers could not be moved)')
+
+
+def _launch_panel(live_pid):
+    """Start panel.py with your own Python (Live's has no python.exe),
+    detached from Live and told to close when Live's process ends. If a
+    panel is already running, the new one hands it Live's process and exits."""
+    import shutil
+    import subprocess
+    exe = shutil.which('pythonw') or shutil.which('python')
+    if not exe:
+        raise OSError('no pythonw.exe or python.exe on PATH')
+    flags = 0x00000008 | 0x00000200 if os.name == 'nt' else 0   # detached, own process group
+    subprocess.Popen([exe, os.path.join(S.HERE, 'panel.py'), '--live-pid', str(live_pid)],
+                     cwd=S.HERE, close_fds=True, creationflags=flags)
 
 
 def _name(obj):
