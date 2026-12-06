@@ -4,3 +4,6 @@ __pycache__/
 *.mp3
 *.wav
 *.mid
+# FirstLoop settings are personal; the defaults are in firstloop/settings.py
+firstloop/settings.json
+*.tmp

@@ -58,6 +58,8 @@ import numpy as np
 import soundfile as sf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Loaded by path, not with a plain import: the parallel workers run this file
+# with python -I, which leaves the script's own folder off sys.path.
 _spec = importlib.util.spec_from_file_location('als_midi_export', os.path.join(HERE, 'als_midi_export.py'))
 amx = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(amx)
