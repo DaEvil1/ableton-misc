@@ -1,7 +1,7 @@
 FirstLoop - turns the MPD218 into a looping controller for Live 12
 (written 6 Dec 2026)
 
-The pads (the same on banks A, B and C)
+The pads (the same on banks A, B and C; the default layout, see the panel)
    13  14  15  16       16  loop: press to record, press again to close
     9  10  11  12       15  redo: delete the last loop and record it again
     5   6   7   8       13  save what's playing now as a section
@@ -58,16 +58,34 @@ Test it outside a jam first
   - First loop on a drum track, then a loop on another track, then a second
     layer on a mic track (should make a copy of the track).
   - With Arrangement Record on: does the tempo lane show the jump, and does
-    the loop hiccup when the bar grid moves? If it does, set
-    ALIGN_GRID = False.
+    the loop hiccup when the bar grid moves? If it does, turn off
+    "Move bar 1 to where the loop closes" in the panel.
+  - Open the panel and check it follows along.
   - Save two sections and switch between them.
   If something goes wrong, the status bar says so and the details are in
   Log.txt; just ask Claude to look. Tests: python tests/test_firstloop.py
-  from the repo root.
+  and python tests/test_panel.py from the repo root.
 
-Settings (top of FirstLoop.py; restart Live after changing)
-  BARS = 4, BPM_RANGE = (80, 160), ALIGN_GRID = True,
-  CANCEL_UNDER_SECONDS = 1.0, NEW_TRACK_FOR_LAYERS = True, and the pad layout.
+The panel (settings and what FirstLoop is doing)
+  pythonw firstloop\panel.py     (from the repo; python instead shows a console)
+  opens http://localhost:8218 in the browser: the pad map with what each
+  pad does right now (recording, which sections are saved), the tempo and
+  which loop set it, and the settings. Click a pad to give it another job.
+  Save writes settings.json next to this file (not in git; only what
+  differs from the defaults). Live picks most changes up within a second;
+  the pad layout, MIDI channel and trigger type need a Live restart, and
+  the panel says so. Close the tab and the panel stops a minute later.
+  It needs nothing but Python 3, and Live doesn't need it to run.
+
+Settings (defaults in settings.py; your changes in settings.json)
+  bars 4, tempo range 80-160, move bar 1 on, cancel under 1 s, new track
+  for layers on, mark things in Live on, channel 10, notes, and the pad
+  layout above. A bad value in settings.json is reported in Live's status
+  bar and the panel, and its default is used.
+
+Marked in Live (setting "mark things in Live")
+  The clip that set the tempo is named "★ first loop (4 bars)" and
+  coloured yellow; layer tracks are numbered: Mic - Clean, Mic - Clean 2, 3.
 
 While the first loop is recording, launch quantization and record
 quantization are switched off and put back afterwards.
@@ -76,3 +94,5 @@ History
   6 Dec 2026: first version; fixed after the first real test (the loop never
   finished, so every press re-closed the first take); only the first loop
   sets the tempo; layers get their own track; section pads.
+  Settings file, live reload, status for the panel, browser panel,
+  first loop and layer tracks marked in Live.

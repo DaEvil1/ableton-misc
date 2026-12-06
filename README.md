@@ -5,8 +5,9 @@ Tooling around live looping and improvising in Ableton Live 12.
 | Folder | What | Runs in |
 | --- | --- | --- |
 | [firstloop/](firstloop/) | MPD218 looping controller: first loop sets the tempo, redo, layers on new tracks, section pads | Live itself (a Remote Script) |
+| [firstloop/panel.py](firstloop/panel.py) | Browser panel for FirstLoop: live pad map and settings | any Python 3: `pythonw firstloop\panel.py` |
 | [analysis/](analysis/) | MIDI export, audio transcription and offline mixdowns of finished sets | a Python 3 venv, see `analysis/requirements.txt` |
-| [tests/](tests/) | Tests for firstloop against a small simulated Live | any Python 3: `python tests/test_firstloop.py` |
+| [tests/](tests/) | Tests for firstloop against a small simulated Live, and for the panel | any Python 3: `python tests/test_firstloop.py`, `python tests/test_panel.py` |
 
 ## Installing firstloop
 

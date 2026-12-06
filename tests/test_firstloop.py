@@ -7,8 +7,10 @@ The mock's schedule_message calls callbacks the way Live does (no argument
 when the parameter is None); the first real-Live bug came from not doing so.
 """
 import copy
+import json
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'mock'))
@@ -16,6 +18,7 @@ sys.path.insert(1, os.path.dirname(HERE))
 import _Framework.ButtonElement as BE  # noqa: E402
 import firstloop  # noqa: E402,F401  the package Live loads
 import firstloop.FirstLoop as FL  # noqa: E402
+import firstloop.settings as S  # noqa: E402
 
 
 # ------------------------------------------------------------ simulated Live --
@@ -131,8 +134,13 @@ class Instance:
         self.song = song
 
 
-def setup(tempo=125.0):
+def setup(tempo=125.0, settings=None):
     BE.REG.clear()
+    tmp = tempfile.mkdtemp()                # never touch the real settings/status
+    S.SETTINGS_PATH = os.path.join(tmp, 'settings.json')
+    S.STATUS_PATH = os.path.join(tmp, 'status', 'status.json')
+    if settings is not None:
+        write_settings(settings)
     song = Song(tempo)
     fl = FL.create_instance(Instance(song))
     return song, fl
@@ -143,6 +151,19 @@ def press(fl, song, pad, track=None):
         song.view.selected_track = track
     BE.REG[35 + pad].l(100)
     return fl.msgs[-1]
+
+
+def write_settings(values):
+    with open(S.SETTINGS_PATH, 'w') as f:
+        json.dump(values, f)
+    st = os.stat(S.SETTINGS_PATH)           # make sure the change is seen
+    os.utime(S.SETTINGS_PATH, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000))
+
+
+def status(fl):
+    fl.run_polls()
+    with open(S.STATUS_PATH) as f:
+        return json.load(f)
 
 
 def play(song, secs):
@@ -259,6 +280,118 @@ def test_sections_keep_their_pads():
 def test_pads_work_on_every_bank():
     setup()
     assert sorted(BE.REG) == sorted(n + o for n in [36 + i for i in range(8)] + [48, 50, 51] for o in (0, 16, 32))
+
+
+
+# --------------------------------------------------- settings, status, names --
+def test_settings_check_falls_back_per_value():
+    cfg, problems = S.check({})
+    assert cfg == S.DEFAULTS and problems == []
+    cfg, problems = S.check({'bars': 8, 'bpm_min': 'fast', 'align_grid': 1, 'channel': 17,
+                             'colour': 'red', 'pads': {'16': 'loop', '17': 'redo', '2': 'dance'}})
+    assert cfg['bars'] == 8 and cfg['bpm_min'] == 80.0 and cfg['align_grid'] is True
+    assert cfg['channel'] == 10 and cfg['pads'] == {'16': 'loop'}
+    assert len(problems) == 6
+    cfg, problems = S.check({'bpm_min': 150, 'bpm_max': 100})
+    assert (cfg['bpm_min'], cfg['bpm_max']) == (80.0, 160.0) and problems
+    assert S.section_pads({'9': 'section', '1': 'loop', '3': 'section'}) == [3, 9]
+
+
+def test_settings_save_keeps_only_changes():
+    setup()
+    cfg = dict(S.DEFAULTS, bars=2)
+    S.save(cfg)
+    with open(S.SETTINGS_PATH) as f:
+        assert json.load(f) == {'bars': 2}
+    assert S.load() == (cfg, [])
+
+
+def test_custom_pad_layout():
+    pads = {'4': 'loop', '3': 'redo', '1': 'save_section', '9': 'section', '10': 'section'}
+    song, fl = setup(settings={'pads': pads})
+    assert fl.msgs[0] == 'FirstLoop: ready (4 loop, 3 redo, 1 save section, 9-10 sections)'
+    assert sorted(BE.REG) == sorted(35 + p + o for p in (1, 3, 4, 9, 10) for o in (0, 16, 32))
+    assert 'no section 1 yet - pad 1 saves' in press(fl, song, 9)
+    assert 'section 1 (pad 9)' in press(fl, song, 1)
+    press(fl, song, 4, song.tracks[0]); play(song, 8); press(fl, song, 4); settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6
+
+
+def test_bad_settings_file_is_reported_and_defaults_used():
+    song, fl = setup(settings={'bars': 0})
+    assert 'bars must be between' in fl.msgs[-1]
+    assert fl._cfg['bars'] == 4
+
+
+def test_settings_reload_while_live_runs():
+    song, fl = setup()
+    write_settings({'bars': 8, 'bpm_min': 60.0, 'bpm_max': 200.0})
+    fl.run_polls()
+    assert fl.msgs[-1] == 'FirstLoop: settings updated'
+    assert fl._fit(16.0) == (8, 120.0)      # 8 bars now, not 4
+    assert fl._fit(8.0) == (4, 120.0)       # 240 BPM is over 200: halved
+    write_settings({'pads': {'1': 'loop'}})
+    fl.run_polls()
+    assert 'restart Live' in fl.msgs[-1]
+    assert fl._cfg['pads'] == S.DEFAULTS['pads'] and fl._cfg['bars'] == 4
+    st = status(fl)
+    assert st['restart_needed'] and st['pads'] == S.DEFAULTS['pads']
+
+
+def test_status_file_follows_what_happens():
+    song, fl = setup()
+    drums = song.tracks[0]
+    st = status(fl)
+    assert st['running'] and st['state'] == 'idle' and st['first_loop'] is None
+    assert st['selected_track'] == 'Drums - Organic' and st['tempo'] == 125.0
+    assert [x['pad'] for x in st['sections']] == list(range(1, 9))
+    press(fl, song, 16, drums)
+    assert status(fl)['state'] == 'recording_first'
+    play(song, 8); press(fl, song, 16)
+    assert status(fl)['state'] == 'fitting'
+    settle(fl, song)
+    st = status(fl)
+    assert st['state'] == 'idle' and st['tempo'] == 120.0
+    assert st['first_loop'] == {'track': 'Drums - Organic', 'bars': 4}
+    press(fl, song, 13)
+    st = status(fl)
+    assert st['sections'][0] == {'pad': 1, 'name': 'Section 1'} and st['sections'][1]['name'] is None
+    assert st['message'].startswith('saved what is playing')
+    drums.clip_slots[0].clip = None
+    assert status(fl)['first_loop'] is None
+    fl.disconnect()
+    assert status(fl)['running'] is False
+
+
+def test_names_in_live():
+    song, fl = setup()
+    drums, mic, _ = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    clip = drums.clip_slots[0].clip
+    assert clip.name == '★ first loop (4 bars)' and clip.color == FL.FIRST_LOOP_COLOR
+    for _ in range(2):
+        press(fl, song, 16, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
+        mic = song.view.selected_track
+    assert [t.name for t in song.tracks] == ['Drums - Organic', 'Mic - Clean', 'Mic - Clean 2', 'S61 - Keys']
+    press(fl, song, 16, mic)                # a layer on the layer
+    assert song.view.selected_track.name == 'Mic - Clean 3'
+
+
+def test_names_in_live_can_be_turned_off():
+    song, fl = setup(settings={'name_in_live': False})
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert not hasattr(drums.clip_slots[0].clip, 'name')
+    press(fl, song, 16, drums)
+    assert song.view.selected_track.name == 'Drums - Organic'
+
+
+def test_layer_names():
+    assert FL._layer_name('Mic', ['Drums']) == 'Mic 2'
+    assert FL._layer_name('Mic 2', ['Mic', 'Drums']) == 'Mic 3'
+    assert FL._layer_name('Mic', ['Mic 2', 'Mic 5']) == 'Mic 6'
+    assert FL._layer_name('Synth 80', ['Drums']) == 'Synth 80 2'
+    assert FL._pads_text([1, 2, 3, 5, 9, 10]) == '1-3, 5, 9-10'
 
 
 if __name__ == '__main__':

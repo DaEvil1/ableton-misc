@@ -2,13 +2,16 @@
 #
 # Press the trigger pad once to start recording a clip on the selected track,
 # press it again to close the loop. Live's tempo is then set so the loop is
-# exactly BARS bars long, the clip is fitted to the new tempo, and (with
-# ALIGN_GRID) the song's bar grid is moved so bar 1 falls where you closed
-# the loop. Arrangement recording can run the whole time.
+# exactly 4 bars long (the bars setting), the clip is fitted to the new
+# tempo, and (with align_grid) the song's bar grid is moved so bar 1 falls
+# where you closed the loop. Arrangement recording can run the whole time.
 #
-# Install: see README.txt next to this file.
+# Install: see README.txt next to this file. The settings (bars, BPM range,
+# pad layout, ...) are in settings.py and settings.json; panel.pyw edits them
+# and shows what FirstLoop is doing.
 
 import math
+import re
 import time
 import traceback
 
@@ -17,28 +20,15 @@ from _Framework.ControlSurface import ControlSurface
 from _Framework.ButtonElement import ButtonElement
 from _Framework.InputControlElement import MIDI_NOTE_TYPE, MIDI_CC_TYPE
 
-# ---------------------------------------------------------------- settings --
-TRIGGER_TYPE = 'note'      # 'note' (a pad or key) or 'cc' (a button sending CC)
-TRIGGER_CHANNEL = 10       # 1-16; MPD218 pads send on channel 10
-# MPD218 pads (factory preset), the same on banks A, B and C:
-#   13  14  15  16      16 = loop, 15 = redo, 13 = save what's playing as a section
-#    9  10  11  12
-#    5   6   7   8      1-8 = launch section 1-8
-#    1   2   3   4
-BANK_OFFSETS = (0, 16, 32)       # bank A starts at note 36, B at 52, C at 68
+from . import settings as S
+
+BANK_OFFSETS = (0, 16, 32)       # MPD218 bank A starts at note 36, B at 52, C at 68
 def _pad(n):
     return tuple(35 + n + o for o in BANK_OFFSETS)
-TRIGGER_NUMBERS = _pad(16)
-REDO_NUMBERS = _pad(15)
-SAVE_SECTION_NUMBERS = _pad(13)
-SECTION_PADS = tuple(range(1, 9))
-BARS = 4                   # how many bars the first loop counts as
-BPM_RANGE = (80.0, 160.0)  # if the tempo lands outside this, BARS is halved/doubled
-ALIGN_GRID = True          # move the bar grid so bar 1 = the moment you close the loop
-CANCEL_UNDER_SECONDS = 1.0 # a second press sooner than this cancels the take
-NEW_TRACK_FOR_LAYERS = True  # pad 16 on a track that is already playing a loop
-                             # records the new layer on a fresh copy of that track
-# ---------------------------------------------------------------------------
+
+POLL_TICKS = 5             # check settings.json and update the status about twice a second
+STATUS_HEARTBEAT = 3.0     # seconds; the status is rewritten at least this often
+FIRST_LOOP_COLOR = 0xFFC800  # Live picks the nearest colour in its palette
 
 
 def create_instance(c_instance):
@@ -53,34 +43,151 @@ class FirstLoop(ControlSurface):
         self._saved = None
         self._last = None      # (track, slot) of the last finished loop, for redo
         self._first = None     # (slot, clip) of the loop that set the tempo
-        self._sections = [None] * len(SECTION_PADS)   # scene saved on each section pad
+        self._first_info = None  # its track name and bar count, for the panel
+        self._message = ''
+        self._polling = True
+        self._poll_failed = False
+        self._status_written = (None, 0.0)
+        self._restart_needed = False
+        # the pad layout, channel and trigger type in self._cfg stay as Live
+        # started with them; everything else follows settings.json
+        self._settings_mtime = S.mtime(S.SETTINGS_PATH)
+        self._cfg, self._problems = S.load()
+        self._section_pads = S.section_pads(self._cfg['pads'])
+        self._sections = [None] * len(self._section_pads)   # scene saved on each section pad
+        actions = {'loop': self._on_press, 'redo': self._on_redo,
+                   'save_section': self._on_save_section}
         with self.component_guard():
-            msg_type = MIDI_NOTE_TYPE if TRIGGER_TYPE == 'note' else MIDI_CC_TYPE
+            msg_type = MIDI_NOTE_TYPE if self._cfg['trigger_type'] == 'note' else MIDI_CC_TYPE
             self._buttons = []
-            pads = [(TRIGGER_NUMBERS, self._on_press), (REDO_NUMBERS, self._on_redo),
-                    (SAVE_SECTION_NUMBERS, self._on_save_section)]
-            for n in SECTION_PADS:
-                pads.append((_pad(n), self._section_launcher(n)))
-            for numbers, listener in pads:
-                for number in numbers:
-                    button = ButtonElement(True, msg_type, TRIGGER_CHANNEL - 1, number)
+            for pad, role in sorted(self._cfg['pads'].items(), key=lambda kv: int(kv[0])):
+                if role == 'section':
+                    listener = self._section_launcher(self._section_pads.index(int(pad)) + 1)
+                else:
+                    listener = actions[role]
+                for number in _pad(int(pad)):
+                    button = ButtonElement(True, msg_type, self._cfg['channel'] - 1, number)
                     button.add_value_listener(listener)
                     self._buttons.append((button, listener))
-        self._say('ready (16 loop, 15 redo, 13 save section, 1-8 sections)')
+        self._say('ready (%s)' % self._layout_text())
+        self._report_problems()
+        self._schedule_poll()
 
     def disconnect(self):
+        self._polling = False
         try:
             for button, listener in self._buttons:
                 button.remove_value_listener(listener)
         except Exception:
             pass
         self._restore_settings()
+        try:
+            S.write_json(S.STATUS_PATH, {'running': False, 'time': time.time(),
+                                         'message': 'FirstLoop stopped (Live closed or the script was turned off)'})
+        except Exception:
+            pass
         ControlSurface.disconnect(self)
 
     # ----------------------------------------------------------- helpers --
     def _say(self, text):
+        self._message = text
         self.show_message('FirstLoop: ' + text)
         self.log_message('FirstLoop: ' + text)
+
+    def _pads_for(self, role):
+        return sorted(int(p) for p, r in self._cfg['pads'].items() if r == role)
+
+    def _layout_text(self):
+        parts = []
+        for role, label in (('loop', 'loop'), ('redo', 'redo'), ('save_section', 'save section')):
+            pads = self._pads_for(role)
+            if pads:
+                parts.append('%s %s' % (_pads_text(pads), label))
+        if self._section_pads:
+            parts.append('%s sections' % _pads_text(self._section_pads))
+        return ', '.join(parts) or 'no pads set up'
+
+    def _report_problems(self):
+        if not self._problems:
+            return
+        for p in self._problems:
+            self.log_message('FirstLoop settings: ' + p)
+        self._say('settings.json: %s%s' % (self._problems[0],
+                  ' (and %d more in Log.txt)' % (len(self._problems) - 1) if len(self._problems) > 1 else ''))
+
+    # ------------------------------------------- settings file and status --
+    def _schedule_poll(self):
+        # Live calls a scheduled callback with no argument when the parameter
+        # is None (see _later); poll takes either.
+        def poll(*_ignored):
+            if not self._polling:
+                return
+            for step in (self._check_settings, self._write_status):
+                try:
+                    step()
+                except Exception:
+                    if not self._poll_failed:   # log once, not twice a second
+                        self._poll_failed = True
+                        self.log_message(traceback.format_exc())
+            self.schedule_message(POLL_TICKS, poll)
+        self.schedule_message(POLL_TICKS, poll)
+
+    def _check_settings(self):
+        m = S.mtime(S.SETTINGS_PATH)
+        if m == self._settings_mtime:
+            return
+        self._settings_mtime = m
+        cfg, self._problems = S.load()
+        self._restart_needed = any(cfg[k] != self._cfg[k] for k in S.RESTART_KEYS)
+        for k, v in cfg.items():
+            if k not in S.RESTART_KEYS:
+                self._cfg[k] = v
+        if self._problems:
+            self._report_problems()
+        elif self._restart_needed:
+            self._say('settings updated; restart Live to use the new pad layout')
+        else:
+            self._say('settings updated')
+
+    def _status(self):
+        song = self.song()
+        take = self._take
+        if take is None:
+            state = 'idle'
+        elif 'closed_at' in take:
+            state = 'fitting'
+        elif take['set_tempo']:
+            state = 'recording_first'
+        else:
+            state = 'recording'
+        return {
+            'running': True,
+            'state': state,
+            'take_track': _name(take['track']) if take else None,
+            'selected_track': _name(song.view.selected_track),
+            'tempo': round(song.tempo, 2),
+            'first_loop': dict(self._first_info) if self._first_info and self._first_exists() else None,
+            'sections': [{'pad': p, 'name': _name(s) if s is not None else None}
+                         for p, s in zip(self._section_pads, self._live_sections())],
+            'pads': self._cfg['pads'],
+            'channel': self._cfg['channel'],
+            'trigger_type': self._cfg['trigger_type'],
+            'restart_needed': self._restart_needed,
+            'problems': list(self._problems),
+            'message': self._message,
+        }
+
+    def _write_status(self):
+        status = self._status()
+        now = time.time()
+        last, at = self._status_written
+        if status == last and now - at < STATUS_HEARTBEAT:
+            return
+        try:
+            S.write_json(S.STATUS_PATH, dict(status, time=now))
+        except OSError:
+            return              # e.g. the panel is reading it right now; next time
+        self._status_written = (status, now)
 
     def _later(self, ticks, func, *args):
         # Live calls a scheduled callback with no argument when the parameter
@@ -151,7 +258,7 @@ class FirstLoop(ControlSurface):
             scenes = list(self.song().scenes)
             self._sections = [s if s is not None and s in scenes else None for s in self._sections]
         except Exception:
-            self._sections = [None] * len(SECTION_PADS)
+            self._sections = [None] * len(self._section_pads)
         return self._sections
 
     def _on_save_section(self, value):
@@ -161,7 +268,7 @@ class FirstLoop(ControlSurface):
             song = self.song()
             sections = self._live_sections()
             if None not in sections:
-                self._say('all %d section pads are used' % len(SECTION_PADS))
+                self._say('all %d section pads are used' % len(self._section_pads))
                 return
             n = sections.index(None) + 1
             before = list(song.scenes)
@@ -173,7 +280,7 @@ class FirstLoop(ControlSurface):
             scene = new[0]
             sections[n - 1] = scene
             scene.name = 'Section %d' % n
-            self._say('saved what is playing as section %d (pad %d)' % (n, n))
+            self._say('saved what is playing as section %d (pad %d)' % (n, self._section_pads[n - 1]))
         except Exception as e:
             self.log_message(traceback.format_exc())
             self._say('error: %s (details in Log.txt)' % e)
@@ -185,7 +292,9 @@ class FirstLoop(ControlSurface):
             try:
                 sections = self._live_sections()
                 if sections[n - 1] is None:
-                    self._say('no section %d yet - pad 13 saves what is playing' % n)
+                    save = self._pads_for('save_section')
+                    self._say('no section %d yet - %s saves what is playing'
+                              % (n, 'pad %d' % save[0] if save else 'a save section pad'))
                     return
                 sections[n - 1].fire()
                 self._say('section %d' % n)
@@ -206,7 +315,7 @@ class FirstLoop(ControlSurface):
                 self._take = None       # stuck: forget it and start fresh
                 self._restore_settings()
             if self._take is None:
-                self._start(layer=NEW_TRACK_FOR_LAYERS)
+                self._start(layer=self._cfg['new_track_for_layers'])
             else:
                 self._close()
         except Exception as e:
@@ -294,6 +403,11 @@ class FirstLoop(ControlSurface):
         except Exception:
             self.log_message(traceback.format_exc())
             self._say('new layer track made, but its copied arrangement clips could not be removed')
+        if self._cfg['name_in_live']:
+            try:
+                new.name = _layer_name(src.name, [t.name for t in song.tracks if t != new])
+            except Exception:
+                self.log_message(traceback.format_exc())
         src.arm = False         # so the input isn't heard and recorded twice
         song.view.selected_track = new
         return new
@@ -308,7 +422,7 @@ class FirstLoop(ControlSurface):
         beats = song.current_song_time - take['start_beat']
         secs = beats * 60.0 / old_tempo if take['was_playing'] and beats > 0 else wall
 
-        if secs < CANCEL_UNDER_SECONDS:
+        if secs < self._cfg['cancel_under_seconds']:
             slot.stop()
             self._take = None
             self._later(2, self._delete_cancelled, slot)
@@ -331,7 +445,7 @@ class FirstLoop(ControlSurface):
 
         slot.fire()                     # end recording, clip starts looping now
         song.tempo = tempo
-        if ALIGN_GRID:
+        if self._cfg['align_grid']:
             bpb = self._beats_per_bar()
             now = song.current_song_time
             target = math.ceil(now / bpb - 1e-6) * bpb
@@ -345,9 +459,9 @@ class FirstLoop(ControlSurface):
 
     def _fit(self, secs):
         bpb = self._beats_per_bar()
-        bars = BARS
+        bars = self._cfg['bars']
         tempo = bars * bpb * 60.0 / secs
-        lo, hi = BPM_RANGE
+        lo, hi = self._cfg['bpm_min'], self._cfg['bpm_max']
         while tempo >= hi and bars > 1:
             bars //= 2
             tempo = bars * bpb * 60.0 / secs
@@ -399,6 +513,9 @@ class FirstLoop(ControlSurface):
                 self._scale_audio(clip, k, loop_beats)
             self._last = (take['track'], slot)
             self._first = (slot, clip)
+            self._first_info = {'track': _name(take['track']), 'bars': take['bars']}
+            if self._cfg['name_in_live']:
+                self._mark_first(clip, take['bars'])
             self._say('%d-bar loop on "%s", %.2f BPM - redo pad to record it again'
                       % (take['bars'], take['track'].name, song.tempo))
         except Exception:
@@ -407,6 +524,14 @@ class FirstLoop(ControlSurface):
         finally:
             self._take = None
             self._restore_settings()
+
+    def _mark_first(self, clip, bars):
+        # make the tempo-setting loop easy to spot in the session view
+        try:
+            clip.name = '★ first loop (%d bars)' % bars    # ★ is a star
+            clip.color = FIRST_LOOP_COLOR
+        except Exception:
+            self.log_message(traceback.format_exc())
 
     def _set_loop(self, clip, loop_beats):
         if clip.loop_end < loop_beats:
@@ -442,3 +567,36 @@ class FirstLoop(ControlSurface):
             # fall back: play the recording at its own speed
             clip.warping = False
             self._say('audio loop left unwarped (warp markers could not be moved)')
+
+
+def _name(obj):
+    try:
+        return obj.name
+    except Exception:       # deleted in Live meanwhile
+        return None
+
+
+def _pads_text(pads):
+    """[1, 2, 3, 5] -> '1-3, 5'"""
+    runs = []
+    for p in pads:
+        if runs and p == runs[-1][1] + 1:
+            runs[-1][1] = p
+        else:
+            runs.append([p, p])
+    return ', '.join('%d' % a if a == b else '%d-%d' % (a, b) for a, b in runs)
+
+
+def _layer_name(name, others):
+    """Name for a new layer copied from the track called name: Mic 2, Mic 3, ...
+    others are the names of the other tracks in the set."""
+    m = re.match(r'^(.*) (\d+)$', name)
+    base = m.group(1) if m and m.group(1) in others else name
+    used = [1]
+    for other in others + [name]:
+        if other == base:
+            continue
+        m = re.match(r'^%s (\d+)$' % re.escape(base), other)
+        if m:
+            used.append(int(m.group(1)))
+    return '%s %d' % (base, max(used) + 1)
