@@ -52,12 +52,27 @@ def test_page_and_state():
     try:
         code, page = get(url + '/')
         assert code == 200 and b'<title>FirstLoop</title>' in page
+        code, icon = get(url + '/favicon.ico')
+        assert code == 200 and icon[:4] == b'\x00\x00\x01\x00'      # an .ico
         state = json.loads(get(url + '/api/state')[1])
         assert state['live'] == 'unknown' and state['status'] is None
         assert state['settings'] == S.DEFAULTS and state['defaults'] == S.DEFAULTS
         S.write_json(server.status_path, {'running': True, 'time': time.time(), 'tempo': 120.0})
         state = json.loads(get(url + '/api/state')[1])
         assert state['live'] == 'running' and state['status']['tempo'] == 120.0
+    finally:
+        server.shutdown()
+
+
+def test_a_second_panel_cannot_take_the_port():
+    server, url = start()
+    try:
+        try:
+            P.PanelServer(server.server_address[1])
+        except OSError:
+            pass
+        else:
+            raise AssertionError('a second panel bound the same port')
     finally:
         server.shutdown()
 

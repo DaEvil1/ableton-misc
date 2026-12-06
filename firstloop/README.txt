@@ -68,9 +68,11 @@ Test it outside a jam first
 
 The panel (settings and what FirstLoop is doing)
   pythonw firstloop\panel.py     (from the repo; python instead shows a console)
-  opens http://localhost:8218 in the browser: the pad map with what each
-  pad does right now (recording, which sections are saved), the tempo and
-  which loop set it, and the settings. Click a pad to give it another job.
+  or the FirstLoop shortcut opens http://localhost:8218 in a window of its
+  own (Chrome or Edge without tabs; --tab for a normal tab): the pad map
+  with what each pad does right now (recording, which sections are
+  saved), the tempo and which loop set it, and the settings. Click a pad
+  to give it another job.
   Save writes settings.json next to this file (not in git; only what
   differs from the defaults). Live picks most changes up within a second;
   the pad layout, MIDI channel and trigger type need a Live restart, and
@@ -83,6 +85,11 @@ The panel (settings and what FirstLoop is doing)
   then always answers on http://localhost:8218 (about 14 MB of memory,
   next to no CPU); bookmark that. After changing panel.py, log out and in
   (or end pythonw in Task Manager and run it again).
+  Shortcuts: python firstloop\panel.py --shortcuts on (or off) puts
+  FirstLoop, with its icon, on the Desktop and in the Start menu (All
+  apps). Windows doesn't let programs pin to the taskbar: right-click
+  either one > Pin to taskbar. The icon is firstloop.ico, drawn by
+  make_icon.py (run it again after changing the design).
 
 Settings (defaults in settings.py; your changes in settings.json)
   bars 4, tempo range 80-160, move bar 1 on, cancel under 1 s, new track
