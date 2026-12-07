@@ -144,7 +144,7 @@ def test_saving_settings():
         code, state = post(url + '/api/settings', cfg)
         assert code == 200 and state['settings']['bars'] == 8
         with open(server.settings_path) as f:
-            assert json.load(f) == {'bars': 8, 'pads': {'16': 'loop', '14': 'redo'}}
+            assert json.load(f) == {'bars': 8, 'pads': {'A16': 'loop', 'A14': 'redo'}}
 
         code, body = post(url + '/api/settings', dict(cfg, bars='lots'))
         assert code == 400 and body['problems'] == ['bars must be a number']

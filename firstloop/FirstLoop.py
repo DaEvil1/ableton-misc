@@ -6,9 +6,11 @@
 # tempo, and (with align_grid) the song's bar grid is moved so bar 1 falls
 # where you closed the loop. Arrangement recording can run the whole time.
 #
-# Install: see README.txt next to this file. The settings (bars, BPM range,
-# pad layout, ...) are in settings.py and settings.json; panel.pyw edits them
-# and shows what FirstLoop is doing.
+# Pad bank B has helpers (undo, mute, select track, metronome, ...) and the
+# knobs change tempo, volume, sends, pitch and a macro; bank C is left for
+# playing. Install: see README.txt next to this file. The settings (bars, BPM
+# range, pad and knob layout, ...) are in settings.py and settings.json;
+# panel.py edits them and shows what FirstLoop is doing.
 
 import math
 import os
@@ -19,18 +21,23 @@ import traceback
 import Live
 from _Framework.ControlSurface import ControlSurface
 from _Framework.ButtonElement import ButtonElement
+from _Framework.EncoderElement import EncoderElement
 from _Framework.InputControlElement import MIDI_NOTE_TYPE, MIDI_CC_TYPE
 
 from . import settings as S
 
-BANK_OFFSETS = (0, 16, 32)       # MPD218 bank A starts at note 36, B at 52, C at 68
-def _pad(n):
-    return tuple(35 + n + o for o in BANK_OFFSETS)
+def _note(bank, n):
+    # MPD218 pad n sends note 35 + n on bank A, 16 higher on B, 32 on C
+    return 35 + n + 16 * S.BANKS.index(bank)
+
 
 POLL_TICKS = 5             # check settings.json and update the status about twice a second
 STATUS_HEARTBEAT = 3.0     # seconds; the status is rewritten at least this often
 FIRST_LOOP_COLOR = 0xFFC800  # Live picks the nearest colour in its palette
 PANEL_DELAY_POLLS = 6      # open the panel about 3 s after Live loads FirstLoop
+TEMPO_STEP = 0.5           # BPM per knob step
+PITCH_STEPS = 3            # knob steps per semitone
+TURN_STATUS_GAP = 0.1      # seconds; a turning knob updates the status at most this often
 
 
 def create_instance(c_instance):
@@ -52,6 +59,11 @@ class FirstLoop(ControlSurface):
         self._status_written = (None, 0.0)
         self._restart_needed = False
         self._last_press = None  # the last pad Live got from the MPD218, for the panel
+        self._last_turn = None   # the last knob turned, for the panel
+        self._turn_written = 0.0
+        self._knob_pos = {}      # last value of each knob in absolute mode
+        self._pitch = [None, 0]  # the clip the pitch knob is changing, steps not yet a semitone
+        self._midi_shift = []    # (clip, semitones) the pitch knob moved MIDI clips by
         self._polls = 0
         # the pad layout, channel and trigger type in self._cfg stay as Live
         # started with them; everything else follows settings.json
@@ -60,20 +72,39 @@ class FirstLoop(ControlSurface):
         self._section_pads = S.section_pads(self._cfg['pads'])
         self._sections = [None] * len(self._section_pads)   # scene saved on each section pad
         actions = {'loop': self._on_press, 'redo': self._on_redo,
-                   'save_section': self._on_save_section}
+                   'save_section': self._on_save_section,
+                   'undo': self._pressed(self._on_undo),
+                   'mute': self._pressed(self._on_mute),
+                   'prev_track': self._pressed(lambda: self._on_select(-1)),
+                   'next_track': self._pressed(lambda: self._on_select(1)),
+                   'stop_clips': self._pressed(self._on_stop_clips),
+                   'metronome': self._pressed(self._on_metronome),
+                   'tempo_reset': self._pressed(self._on_tempo_reset)}
         with self.component_guard():
             msg_type = MIDI_NOTE_TYPE if self._cfg['trigger_type'] == 'note' else MIDI_CC_TYPE
             self._buttons = []
-            for pad, role in sorted(self._cfg['pads'].items(), key=lambda kv: int(kv[0])):
+            for key, role in sorted(self._cfg['pads'].items(), key=lambda kv: S.sort_key(kv[0])):
                 if role == 'section':
-                    listener = self._section_launcher(self._section_pads.index(int(pad)) + 1)
+                    listener = self._section_launcher(self._section_pads.index(key) + 1)
                 else:
                     listener = actions[role]
-                for bank, number in enumerate(_pad(int(pad))):
-                    button = ButtonElement(True, msg_type, self._cfg['channel'] - 1, number)
-                    counted = self._counted(int(pad), 'ABC'[bank], listener)
-                    button.add_value_listener(counted)
-                    self._buttons.append((button, counted))
+                bank, n = S.pad_key(key)
+                button = ButtonElement(True, msg_type, self._cfg['channel'] - 1, _note(bank, n))
+                counted = self._counted(n, bank, listener)
+                button.add_value_listener(counted)
+                self._buttons.append((button, counted))
+            # every knob on every control bank, so the panel sees them all;
+            # what each one does is looked up when it turns
+            seen = set()
+            for i, cc in enumerate(self._cfg['knob_ccs']):
+                if cc in seen:
+                    continue
+                seen.add(cc)
+                knob = EncoderElement(MIDI_CC_TYPE, self._cfg['knob_channel'] - 1, cc,
+                                      Live.MidiMap.MapMode.absolute)
+                listener = self._knob_listener('%s%d' % (S.BANKS[i // 6], i % 6 + 1))
+                knob.add_value_listener(listener)
+                self._buttons.append((knob, listener))
         self._say('ready (%s)' % self._layout_text())
         self._report_problems()
         self._schedule_poll()
@@ -94,22 +125,26 @@ class FirstLoop(ControlSurface):
         ControlSurface.disconnect(self)
 
     # ----------------------------------------------------------- helpers --
-    def _say(self, text):
+    def _say(self, text, log=True):
         self._message = text
         self.show_message('FirstLoop: ' + text)
-        self.log_message('FirstLoop: ' + text)
+        if log:
+            self.log_message('FirstLoop: ' + text)
 
     def _pads_for(self, role):
-        return sorted(int(p) for p, r in self._cfg['pads'].items() if r == role)
+        return sorted((p for p, r in self._cfg['pads'].items() if r == role), key=S.sort_key)
 
     def _layout_text(self):
         parts = []
         for role, label in (('loop', 'loop'), ('redo', 'redo'), ('save_section', 'save section')):
             pads = self._pads_for(role)
             if pads:
-                parts.append('%s %s' % (_pads_text(pads), label))
+                parts.append('%s %s' % (_keys_text(pads), label))
         if self._section_pads:
-            parts.append('%s sections' % _pads_text(self._section_pads))
+            parts.append('%s sections' % _keys_text(self._section_pads))
+        others = [p for p, r in self._cfg['pads'].items() if r not in S.ROLES[:4]]
+        if others:
+            parts.append('%s helpers' % _keys_text(sorted(others, key=S.sort_key)))
         return ', '.join(parts) or 'no pads set up'
 
     def _report_problems(self):
@@ -134,6 +169,18 @@ class FirstLoop(ControlSurface):
                 except Exception:
                     pass        # the poll reports it
         return pressed
+
+    def _pressed(self, action):
+        # a pad that does one thing per press
+        def listener(value):
+            if not value:
+                return
+            try:
+                action()
+            except Exception as e:
+                self.log_message(traceback.format_exc())
+                self._say('error: %s (details in Log.txt)' % e)
+        return listener
 
     # ------------------------------------------- settings file and status --
     def _schedule_poll(self):
@@ -199,13 +246,20 @@ class FirstLoop(ControlSurface):
             'first_loop': dict(self._first_info) if self._first_info and self._first_exists() else None,
             'sections': [{'pad': p, 'name': _name(s) if s is not None else None}
                          for p, s in zip(self._section_pads, self._live_sections())],
+            'selected_muted': _attr(song.view.selected_track, 'mute'),
+            'metronome': _attr(song, 'metronome'),
             'pads': self._cfg['pads'],
             'channel': self._cfg['channel'],
             'trigger_type': self._cfg['trigger_type'],
+            'knobs': dict(self._cfg['knobs']),
+            'knob_values': dict((k, self._knob_value(r)) for k, r in self._cfg['knobs'].items()),
+            'knob_channel': self._cfg['knob_channel'],
+            'knob_ccs': self._cfg['knob_ccs'],
             'restart_needed': self._restart_needed,
             'problems': list(self._problems),
             'message': self._message,
             'press': self._last_press,
+            'turn': self._last_turn,
         }
 
     def _write_status(self):
@@ -311,7 +365,7 @@ class FirstLoop(ControlSurface):
             scene = new[0]
             sections[n - 1] = scene
             scene.name = 'Section %d' % n
-            self._say('saved what is playing as section %d (pad %d)' % (n, self._section_pads[n - 1]))
+            self._say('saved what is playing as section %d (pad %s)' % (n, self._section_pads[n - 1]))
         except Exception as e:
             self.log_message(traceback.format_exc())
             self._say('error: %s (details in Log.txt)' % e)
@@ -325,7 +379,7 @@ class FirstLoop(ControlSurface):
                 if sections[n - 1] is None:
                     save = self._pads_for('save_section')
                     self._say('no section %d yet - %s saves what is playing'
-                              % (n, 'pad %d' % save[0] if save else 'a save section pad'))
+                              % (n, 'pad %s' % save[0] if save else 'a save section pad'))
                     return
                 sections[n - 1].fire()
                 self._say('section %d' % n)
@@ -512,6 +566,228 @@ class FirstLoop(ControlSurface):
             if self._take is None:      # a redo may already be recording again
                 self._restore_settings()
 
+    # ------------------------------------------------------- helper pads --
+    def _busy(self):
+        if self._take is not None:
+            self._say('finish (or redo) the loop first')
+            return True
+        return False
+
+    def _on_undo(self):
+        song = self.song()
+        if self._busy():
+            return
+        if not song.can_undo:
+            self._say('nothing to undo')
+            return
+        song.undo()
+        self._say('undo')
+
+    def _on_mute(self):
+        song = self.song()
+        track = song.view.selected_track
+        if track == song.master_track:
+            self._say('the master track has no mute')
+            return
+        track.mute = not track.mute
+        self._say('%s "%s"' % ('muted' if track.mute else 'unmuted', track.name))
+
+    def _on_select(self, step):
+        song = self.song()
+        tracks = list(song.visible_tracks)
+        if not tracks:
+            return
+        current = song.view.selected_track
+        if current in tracks:
+            i = max(0, min(len(tracks) - 1, tracks.index(current) + step))
+        else:                   # a return track or the master: come back from the right
+            i = len(tracks) - 1
+        song.view.selected_track = tracks[i]
+        self._say('selected "%s"' % tracks[i].name)
+
+    def _on_stop_clips(self):
+        if self._busy():
+            return
+        self.song().stop_all_clips()
+        self._say('stopping all clips')
+
+    def _on_metronome(self):
+        song = self.song()
+        song.metronome = not song.metronome
+        self._say('metronome %s' % ('on' if song.metronome else 'off'))
+
+    def _first_loop_tempo_busy(self, log=True):
+        if self._take is not None and self._take['set_tempo']:
+            self._say('the first loop sets the tempo when it closes', log=log)
+            return True
+        return False
+
+    def _on_tempo_reset(self):
+        if self._first_loop_tempo_busy():
+            return
+        if not (self._first_info and self._first_exists()):
+            self._say('no first loop to take the tempo from')
+            return
+        self.song().tempo = self._first_info['tempo']
+        self._say('tempo back to %.2f BPM' % self._first_info['tempo'])
+
+    # ------------------------------------------------------------- knobs --
+    def _knob_listener(self, key):
+        def turned(value):
+            step = self._knob_step(key, value)
+            if not step:
+                return
+            role = self._cfg['knobs'].get(key)
+            try:
+                if role:
+                    getattr(self, '_turn_' + role)(step)
+                else:
+                    self._say('knob %s does nothing yet (the panel sets it)' % key, log=False)
+            except Exception as e:
+                self.log_message(traceback.format_exc())
+                self._say('error: %s (details in Log.txt)' % e)
+            count = self._last_turn['count'] + 1 if self._last_turn else 1
+            self._last_turn = {'knob': key, 'count': count}
+            now = time.time()
+            if now - self._turn_written >= TURN_STATUS_GAP:
+                self._turn_written = now
+                try:
+                    self._write_status()
+                except Exception:
+                    pass        # the poll reports it
+        return turned
+
+    def _knob_step(self, key, value):
+        """How many steps the knob moved: relative knobs send 1-63 up and
+        127-65 down; for absolute ones it is the change since the last value."""
+        if self._cfg['knob_mode'] == 'relative':
+            return value if value < 64 else (value - 128 if value > 64 else 0)
+        last = self._knob_pos.get(key)
+        self._knob_pos[key] = value
+        return 0 if last is None else value - last
+
+    def _turn_tempo(self, step):
+        if self._first_loop_tempo_busy(log=False):
+            return
+        song = self.song()
+        song.tempo = max(20.0, min(999.0, song.tempo + step * TEMPO_STEP))
+        self._say('tempo %.2f BPM' % song.tempo, log=False)
+
+    def _turn_volume(self, step):
+        track = self.song().view.selected_track
+        _nudge(track.mixer_device.volume, step)
+        self._say('"%s" volume %s' % (track.name, _shown(track.mixer_device.volume)), log=False)
+
+    def _turn_send_a(self, step):
+        self._turn_send(0, step)
+
+    def _turn_send_b(self, step):
+        self._turn_send(1, step)
+
+    def _turn_send(self, i, step):
+        song = self.song()
+        track = song.view.selected_track
+        sends = list(track.mixer_device.sends)
+        if i >= len(sends):
+            self._say('"%s" has no send %s (add a return track in Live)' % (track.name, 'AB'[i]), log=False)
+            return
+        _nudge(sends[i], step)
+        returns = list(song.return_tracks)
+        to = returns[i].name if i < len(returns) else 'return %s' % 'AB'[i]
+        self._say('"%s" to %s %s' % (track.name, to, _shown(sends[i])), log=False)
+
+    def _pitch_clip(self):
+        # the clip playing on the selected track, else the last loop recorded
+        song = self.song()
+        track = song.view.selected_track
+        i = _attr(track, 'playing_slot_index', -1)
+        if i is not None and i >= 0:
+            slot = list(track.clip_slots)[i]
+            if slot.has_clip:
+                return track, slot.clip
+        if self._last is not None and self._last[1].has_clip:
+            return self._last[0], self._last[1].clip
+        return None, None
+
+    def _turn_pitch(self, step):
+        track, clip = self._pitch_clip()
+        if clip is None:
+            self._say('no loop playing on the selected track to change the pitch of', log=False)
+            return
+        if self._pitch[0] != clip:
+            self._pitch = [clip, 0]
+        self._pitch[1] += step
+        semis = int(self._pitch[1] / float(PITCH_STEPS))     # towards zero
+        self._pitch[1] -= semis * PITCH_STEPS
+        if semis:
+            if clip.is_midi_clip:
+                self._shift_midi(clip, semis)
+            else:
+                clip.pitch_coarse = max(-48, min(48, clip.pitch_coarse + semis))
+        self._say('"%s" loop %s' % (track.name, self._clip_pitch(clip)), log=False)
+
+    def _midi_shifted(self, clip):
+        for i, (c, n) in enumerate(self._midi_shift):
+            if c == clip:
+                return i, n
+        return None, 0
+
+    def _shift_midi(self, clip, semis):
+        notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+        if not notes:
+            return
+        semis = max(semis, -min(n.pitch for n in notes))
+        semis = min(semis, 127 - max(n.pitch for n in notes))
+        for n in notes:
+            n.pitch += semis
+        clip.apply_note_modifications(notes)
+        i, old = self._midi_shifted(clip)
+        if i is not None:
+            del self._midi_shift[i]
+        self._midi_shift.append((clip, old + semis))
+        del self._midi_shift[:-20]          # only recent clips are worth remembering
+
+    def _clip_pitch(self, clip):
+        semis = self._midi_shifted(clip)[1] if clip.is_midi_clip else clip.pitch_coarse
+        return '%+d st' % semis if semis else 'original pitch'
+
+    def _macro(self):
+        track = self.song().view.selected_track
+        for device in track.devices:
+            if getattr(device, 'can_have_chains', False) and len(device.parameters) > 1:
+                return track, device.parameters[1]      # 0 is the rack's on/off
+        return track, None
+
+    def _turn_macro(self, step):
+        track, param = self._macro()
+        if param is None:
+            self._say('no rack on "%s" for the macro knob' % track.name, log=False)
+            return
+        _nudge(param, step)
+        self._say('"%s" %s %s' % (track.name, param.name, _shown(param)), log=False)
+
+    def _knob_value(self, role):
+        """What the knob would change, as the panel shows it; None if nothing."""
+        try:
+            song = self.song()
+            track = song.view.selected_track
+            if role == 'tempo':
+                return '%.2f BPM' % song.tempo
+            if role == 'volume':
+                return _shown(track.mixer_device.volume)
+            if role in ('send_a', 'send_b'):
+                sends = list(track.mixer_device.sends)
+                i = 0 if role == 'send_a' else 1
+                return _shown(sends[i]) if i < len(sends) else None
+            if role == 'pitch':
+                clip = self._pitch_clip()[1]
+                return self._clip_pitch(clip) if clip is not None else None
+            if role == 'macro':
+                param = self._macro()[1]
+                return '%s %s' % (param.name, _shown(param)) if param is not None else None
+        except Exception:
+            return None
+
     # ------------------------------------------- fit the clip to the tempo --
     def _finish(self):
         take = self._take
@@ -544,7 +820,8 @@ class FirstLoop(ControlSurface):
                 self._scale_audio(clip, k, loop_beats)
             self._last = (take['track'], slot)
             self._first = (slot, clip)
-            self._first_info = {'track': _name(take['track']), 'bars': take['bars']}
+            self._first_info = {'track': _name(take['track']), 'bars': take['bars'],
+                                'tempo': round(song.tempo, 2)}
             if self._cfg['name_in_live']:
                 self._mark_first(clip, take['bars'])
             self._say('%d-bar loop on "%s", %.2f BPM - redo pad to record it again'
@@ -621,15 +898,37 @@ def _name(obj):
         return None
 
 
-def _pads_text(pads):
-    """[1, 2, 3, 5] -> '1-3, 5'"""
+def _attr(obj, name, default=None):
+    try:
+        return getattr(obj, name)
+    except Exception:       # deleted in Live meanwhile
+        return default
+
+
+def _nudge(param, step):
+    # a knob step moves a Live parameter 1/127 of its range
+    span = param.max - param.min
+    param.value = max(param.min, min(param.max, param.value + step * span / 127.0))
+
+
+def _shown(param):
+    # the value as Live shows it (-6.0 dB, 42 %, ...)
+    try:
+        return param.str_for_value(param.value)
+    except Exception:
+        return '%d%%' % round(100.0 * (param.value - param.min) / (param.max - param.min))
+
+
+def _keys_text(keys):
+    """['A1', 'A2', 'A3', 'A5', 'B1'] -> 'A1-3, A5, B1'"""
     runs = []
-    for p in pads:
-        if runs and p == runs[-1][1] + 1:
-            runs[-1][1] = p
+    for key in keys:
+        bank, n = S.pad_key(key)
+        if runs and runs[-1][0] == bank and n == runs[-1][2] + 1:
+            runs[-1][2] = n
         else:
-            runs.append([p, p])
-    return ', '.join('%d' % a if a == b else '%d-%d' % (a, b) for a, b in runs)
+            runs.append([bank, n, n])
+    return ', '.join('%s%d' % (b, x) if x == y else '%s%d-%d' % (b, x, y) for b, x, y in runs)
 
 
 def _layer_name(name, others):

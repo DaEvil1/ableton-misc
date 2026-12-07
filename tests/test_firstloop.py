@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'mock'))
 sys.path.insert(1, os.path.dirname(HERE))
 import _Framework.ButtonElement as BE  # noqa: E402
+import _Framework.EncoderElement as EE  # noqa: E402
 import firstloop  # noqa: E402,F401  the package Live loads
 import firstloop.FirstLoop as FL  # noqa: E402
 import firstloop.settings as S  # noqa: E402
@@ -23,8 +24,16 @@ import firstloop.settings as S  # noqa: E402
 
 # ------------------------------------------------------------ simulated Live --
 class Note:
-    def __init__(self, t, d):
-        self.start_time, self.duration = t, d
+    def __init__(self, t, d, pitch=60):
+        self.start_time, self.duration, self.pitch = t, d, pitch
+
+
+class Param:
+    def __init__(self, value, lo=0.0, hi=1.0, name='Volume'):
+        self.value, self.min, self.max, self.name = value, lo, hi, name
+
+    def str_for_value(self, v):
+        return '%.2f' % v
 
 
 class Clip:
@@ -32,6 +41,7 @@ class Clip:
 
     def __init__(self):
         self.is_recording = True
+        self.pitch_coarse = 0
         self.notes = [Note(0, .5)]
         self.loop_start = self.loop_end = self.start_marker = self.end_marker = 0
         self.looping = False
@@ -77,9 +87,13 @@ class Track:
     can_be_armed = True
 
     def __init__(self, name, song):
-        self.name, self.arm = name, False
+        self.name, self.arm, self.mute = name, False, False
         self.clip_slots = [Slot(song) for _ in range(4)]
         self.arrangement_clips = ['arr1', 'arr2']
+        self.mixer_device = type('Mixer', (), {})()
+        self.mixer_device.volume = Param(0.85)
+        self.mixer_device.sends = [Param(0.0, name='A'), Param(0.0, name='B')]
+        self.devices = []
 
     @property
     def playing_slot_index(self):
@@ -111,6 +125,19 @@ class Song:
         self.scenes = [Scene(str(i)) for i in range(4)]
         self.view = type('View', (), {})()
         self.view.selected_track, self.view.selected_scene = self.tracks[0], self.scenes[0]
+        self.master_track = Track('Master', self)
+        self.return_tracks = [Track('Reverb', self), Track('Delay', self)]
+        self.metronome, self.can_undo, self.undone, self.stopped = False, True, 0, 0
+
+    @property
+    def visible_tracks(self):
+        return self.tracks
+
+    def undo(self):
+        self.undone += 1
+
+    def stop_all_clips(self):
+        self.stopped += 1
 
     def duplicate_track(self, i):
         src = self.tracks[i]
@@ -136,6 +163,7 @@ class Instance:
 
 def setup(tempo=125.0, settings=None):
     BE.REG.clear()
+    EE.KNOBS.clear()
     tmp = tempfile.mkdtemp()                # never touch the real settings/status
     S.SETTINGS_PATH = os.path.join(tmp, 'settings.json')
     S.STATUS_PATH = os.path.join(tmp, 'status', 'status.json')
@@ -151,10 +179,19 @@ def setup(tempo=125.0, settings=None):
 LAUNCHES = []
 
 
-def press(fl, song, pad, track=None):
+def press(fl, song, pad, track=None, bank='A'):
     if track is not None:
         song.view.selected_track = track
-    BE.REG[35 + pad].l(100)
+    BE.REG[FL._note(bank, pad)].l(100)
+    return fl.msgs[-1]
+
+
+KNOB_CC = dict(('%s%d' % ('ABC'[i // 6], i % 6 + 1), cc) for i, cc in enumerate(S.DEFAULTS['knob_ccs']))
+
+
+def turn(fl, knob, *values):
+    for v in values:
+        EE.KNOBS[KNOB_CC[knob]].l(v)
     return fl.msgs[-1]
 
 
@@ -282,10 +319,12 @@ def test_sections_keep_their_pads():
     assert fl._sections[0].name == 'Section 1' and fl._sections[1] is s2
 
 
-def test_pads_work_on_every_bank():
+def test_banks_a_and_b_are_used_and_c_is_free():
     setup()
-    assert sorted(BE.REG) == sorted(n + o for n in [36 + i for i in range(8)] + [48, 50, 51] for o in (0, 16, 32))
-
+    bank_a = [36 + i for i in range(8)] + [48, 50, 51]
+    bank_b = [35 + 16 + p for p in (9, 11, 12, 13, 14, 15, 16)]
+    assert sorted(BE.REG) == sorted(bank_a + bank_b)    # notes 68-83 (bank C) reach the tracks
+    assert sorted(EE.KNOBS) == sorted(S.DEFAULTS['knob_ccs'])
 
 
 # --------------------------------------------------- settings, status, names --
@@ -293,13 +332,17 @@ def test_settings_check_falls_back_per_value():
     cfg, problems = S.check({})
     assert cfg == S.DEFAULTS and problems == []
     cfg, problems = S.check({'bars': 8, 'bpm_min': 'fast', 'align_grid': 1, 'channel': 17,
-                             'colour': 'red', 'pads': {'16': 'loop', '17': 'redo', '2': 'dance'}})
+                             'colour': 'red', 'pads': {'16': 'loop', '17': 'redo', '2': 'dance', 'b3': 'mute'}})
     assert cfg['bars'] == 8 and cfg['bpm_min'] == 80.0 and cfg['align_grid'] is True
-    assert cfg['channel'] == 10 and cfg['pads'] == {'16': 'loop'}
+    assert cfg['channel'] == 10 and cfg['pads'] == {'A16': 'loop', 'B3': 'mute'}   # old files: bank A
     assert len(problems) == 6
     cfg, problems = S.check({'bpm_min': 150, 'bpm_max': 100})
     assert (cfg['bpm_min'], cfg['bpm_max']) == (80.0, 160.0) and problems
-    assert S.section_pads({'9': 'section', '1': 'loop', '3': 'section'}) == [3, 9]
+    assert S.section_pads({'B1': 'section', 'A1': 'loop', 'A9': 'section', 'A3': 'section'}) == ['A3', 'A9', 'B1']
+    cfg, problems = S.check({'knobs': {'A1': 'pitch', 'D1': 'tempo', 'B7': 'tempo', 'C2': 'pan'},
+                             'knob_mode': 'steps', 'knob_ccs': [1, 2]})
+    assert cfg['knobs'] == {'A1': 'pitch'} and cfg['knob_mode'] == 'absolute'
+    assert cfg['knob_ccs'] == S.DEFAULTS['knob_ccs'] and len(problems) == 5
 
 
 def test_settings_save_keeps_only_changes():
@@ -314,10 +357,10 @@ def test_settings_save_keeps_only_changes():
 def test_custom_pad_layout():
     pads = {'4': 'loop', '3': 'redo', '1': 'save_section', '9': 'section', '10': 'section'}
     song, fl = setup(settings={'pads': pads})
-    assert fl.msgs[0] == 'FirstLoop: ready (4 loop, 3 redo, 1 save section, 9-10 sections)'
-    assert sorted(BE.REG) == sorted(35 + p + o for p in (1, 3, 4, 9, 10) for o in (0, 16, 32))
-    assert 'no section 1 yet - pad 1 saves' in press(fl, song, 9)
-    assert 'section 1 (pad 9)' in press(fl, song, 1)
+    assert fl.msgs[0] == 'FirstLoop: ready (A4 loop, A3 redo, A1 save section, A9-10 sections)'
+    assert sorted(BE.REG) == sorted(35 + p for p in (1, 3, 4, 9, 10))
+    assert 'no section 1 yet - pad A1 saves' in press(fl, song, 9)
+    assert 'section 1 (pad A9)' in press(fl, song, 1)
     press(fl, song, 4, song.tracks[0]); play(song, 8); press(fl, song, 4); settle(fl, song)
     assert abs(song.tempo - 120.0) < 1e-6
 
@@ -349,7 +392,7 @@ def test_status_file_follows_what_happens():
     st = status(fl)
     assert st['running'] and st['state'] == 'idle' and st['first_loop'] is None
     assert st['selected_track'] == 'Drums - Organic' and st['tempo'] == 125.0
-    assert [x['pad'] for x in st['sections']] == list(range(1, 9))
+    assert [x['pad'] for x in st['sections']] == ['A%d' % n for n in range(1, 9)]
     press(fl, song, 16, drums)
     assert status(fl)['state'] == 'recording_first'
     play(song, 8); press(fl, song, 16)
@@ -357,10 +400,10 @@ def test_status_file_follows_what_happens():
     settle(fl, song)
     st = status(fl)
     assert st['state'] == 'idle' and st['tempo'] == 120.0
-    assert st['first_loop'] == {'track': 'Drums - Organic', 'bars': 4}
+    assert st['first_loop'] == {'track': 'Drums - Organic', 'bars': 4, 'tempo': 120.0}
     press(fl, song, 13)
     st = status(fl)
-    assert st['sections'][0] == {'pad': 1, 'name': 'Section 1'} and st['sections'][1]['name'] is None
+    assert st['sections'][0] == {'pad': 'A1', 'name': 'Section 1'} and st['sections'][1]['name'] is None
     assert st['message'].startswith('saved what is playing')
     drums.clip_slots[0].clip = None
     assert status(fl)['first_loop'] is None
@@ -371,12 +414,12 @@ def test_status_file_follows_what_happens():
 def test_presses_reach_the_status_at_once():
     song, fl = setup()
     assert status(fl)['press'] is None
-    BE.REG[35 + 3 + 16].l(100)              # pad 3 on bank B: no section yet
-    BE.REG[35 + 3 + 16].l(0)                # releasing it is not a press
+    BE.REG[35 + 11 + 16].l(100)             # pad 11 on bank B: metronome
+    BE.REG[35 + 11 + 16].l(0)               # releasing it is not a press
     with open(S.STATUS_PATH) as f:          # written by the press, before any poll
         st = json.load(f)
-    assert st['press'] == {'pad': 3, 'bank': 'B', 'count': 1}
-    assert 'no section 3 yet' in st['message']
+    assert st['press'] == {'pad': 11, 'bank': 'B', 'count': 1}
+    assert st['message'] == 'metronome on' and st['metronome'] is True
     press(fl, song, 16, song.tracks[0])
     st = status(fl)
     assert st['press'] == {'pad': 16, 'bank': 'A', 'count': 2} and st['state'] == 'recording_first'
@@ -439,7 +482,135 @@ def test_layer_names():
     assert FL._layer_name('Mic 2', ['Mic', 'Drums']) == 'Mic 3'
     assert FL._layer_name('Mic', ['Mic 2', 'Mic 5']) == 'Mic 6'
     assert FL._layer_name('Synth 80', ['Drums']) == 'Synth 80 2'
-    assert FL._pads_text([1, 2, 3, 5, 9, 10]) == '1-3, 5, 9-10'
+    assert FL._keys_text(['A1', 'A2', 'A3', 'A5', 'A9', 'A10', 'B1']) == 'A1-3, A5, A9-10, B1'
+
+
+# ------------------------------------------------------- helpers and knobs --
+def first_loop(fl, song):
+    press(fl, song, 16, song.tracks[0]); play(song, 8); press(fl, song, 16); settle(fl, song)
+    song.tempo = round(song.tempo, 6)        # 120.0, not 119.99999999
+
+
+def test_helper_pads():
+    song, fl = setup()
+    drums, mic, keys = song.tracks
+    press(fl, song, 16, mic)                # recording: no undo or stopping in the middle
+    assert 'finish (or redo) the loop first' in press(fl, song, 16, bank='B')
+    assert 'finish (or redo)' in press(fl, song, 9, bank='B')
+    assert 'sets the tempo when it closes' in press(fl, song, 12, bank='B')
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert press(fl, song, 16, bank='B') == 'FirstLoop: undo' and song.undone == 1
+    song.can_undo = False
+    assert 'nothing to undo' in press(fl, song, 16, bank='B')
+    assert press(fl, song, 15, bank='B') == 'FirstLoop: muted "Mic - Clean"' and mic.mute
+    press(fl, song, 15, bank='B')
+    assert not mic.mute
+    assert press(fl, song, 14, bank='B') == 'FirstLoop: selected "S61 - Keys"'
+    press(fl, song, 14, bank='B')
+    assert song.view.selected_track is keys        # stays on the last track
+    press(fl, song, 13, bank='B'); press(fl, song, 13, bank='B'); press(fl, song, 13, bank='B')
+    assert song.view.selected_track is drums
+    song.view.selected_track = song.master_track
+    assert 'no mute' in press(fl, song, 15, bank='B')
+    press(fl, song, 13, bank='B')
+    assert song.view.selected_track is keys        # from the master: the last track
+    press(fl, song, 9, bank='B')
+    assert song.stopped == 1
+    press(fl, song, 11, bank='B')
+    assert song.metronome
+    song.tempo = 133.0
+    assert press(fl, song, 12, bank='B') == 'FirstLoop: tempo back to 120.00 BPM' and song.tempo == 120.0
+
+
+def test_tempo_reset_needs_a_first_loop():
+    song, fl = setup()
+    assert 'no first loop' in press(fl, song, 12, bank='B')
+
+
+def test_knobs_absolute():
+    song, fl = setup()
+    first_loop(fl, song)
+    mic = song.tracks[1]
+    song.view.selected_track = mic
+    turn(fl, 'A1', 64)                      # the first value only says where the knob is
+    assert song.tempo == 120.0
+    assert turn(fl, 'A1', 68) == 'FirstLoop: tempo 122.00 BPM'
+    turn(fl, 'A1', 60)
+    assert song.tempo == 118.0
+    turn(fl, 'A2', 100, 90)
+    assert abs(mic.mixer_device.volume.value - (0.85 - 10 / 127.0)) < 1e-9
+    assert turn(fl, 'A3', 0, 127) == 'FirstLoop: "Mic - Clean" to Reverb 1.00'
+    turn(fl, 'A3', 127, 0, 20)              # stays within the range
+    assert abs(mic.mixer_device.sends[0].value - 20 / 127.0) < 1e-9
+    mic.mixer_device.sends = mic.mixer_device.sends[:1]
+    assert 'has no send B' in turn(fl, 'A4', 10, 20)
+    assert 'no rack on "Mic - Clean"' in turn(fl, 'A6', 10, 20)
+    rack = type('Rack', (), {'can_have_chains': True})()
+    rack.parameters = [Param(1, name='Device On'), Param(0.0, 0.0, 127.0, name='Filter')]
+    mic.devices = [type('Eq', (), {'parameters': []})(), rack]
+    assert turn(fl, 'A6', 30) == 'FirstLoop: "Mic - Clean" Filter 10.00'
+    assert 'knob B1 does nothing yet' in turn(fl, 'B1', 0, 5)
+    assert not any(l.startswith('FirstLoop: tempo ') for l in fl.logs)   # turning isn't logged
+
+
+def test_knobs_relative():
+    song, fl = setup(settings={'knob_mode': 'relative'})
+    first_loop(fl, song)
+    turn(fl, 'A1', 1, 1, 3)
+    assert song.tempo == 122.5
+    turn(fl, 'A1', 127, 126)
+    assert song.tempo == 121.0
+    turn(fl, 'A1', 0, 64)                   # no movement
+    assert song.tempo == 121.0
+
+
+def test_tempo_knob_waits_for_the_first_loop():
+    song, fl = setup()
+    press(fl, song, 16, song.tracks[0])
+    turn(fl, 'A1', 10, 30)
+    assert song.tempo == 125.0 and 'sets the tempo when it closes' in fl.msgs[-1]
+
+
+def test_pitch_knob():
+    song, fl = setup()
+    first_loop(fl, song)
+    drums, mic, _ = song.tracks
+    clip = drums.clip_slots[0].clip         # MIDI: the notes move
+    clip.notes = [Note(0, 1, 60), Note(1, 1, 125)]
+    turn(fl, 'A5', 0, 2)
+    assert [n.pitch for n in clip.notes] == [60, 125] and 'original pitch' in fl.msgs[-1]
+    assert turn(fl, 'A5', 3) == 'FirstLoop: "Drums - Organic" loop +1 st'
+    turn(fl, 'A5', 12)
+    assert [n.pitch for n in clip.notes] == [62, 127]   # the highest note stops at 127
+    audio = Clip()
+    audio.is_midi_clip, audio.is_recording = False, False
+    mic.clip_slots[1].clip = audio
+    song.view.selected_track = mic          # the clip playing on the selected track
+    assert turn(fl, 'A5', 6) == 'FirstLoop: "Mic - Clean" loop -2 st' and audio.pitch_coarse == -2
+    st = status(fl)
+    assert st['knob_values']['A5'] == '-2 st' and st['knob_values']['A1'] == '120.00 BPM'
+    assert st['knob_values']['A3'] == '0.00' and st['knob_values']['A6'] is None
+
+
+def test_knob_turns_reach_the_status():
+    song, fl = setup()
+    turn(fl, 'C6', 3)
+    turn(fl, 'C6', 4)
+    with open(S.STATUS_PATH) as f:          # written by the turn, before any poll
+        st = json.load(f)
+    assert st['turn'] == {'knob': 'C6', 'count': 1}
+    assert st['knobs'] == S.DEFAULTS['knobs'] and st['knob_channel'] == 1
+    assert status(fl)['turn'] == {'knob': 'C6', 'count': 1}   # the first value was no turn
+
+
+def test_knob_roles_follow_the_settings_file():
+    song, fl = setup()
+    write_settings({'knobs': {'B1': 'tempo'}})
+    fl.run_polls()
+    assert not fl._restart_needed
+    turn(fl, 'B1', 10, 12)
+    assert song.tempo == 126.0
+    assert 'does nothing yet' in turn(fl, 'A1', 10, 12)
 
 
 if __name__ == '__main__':

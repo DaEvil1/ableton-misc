@@ -1,13 +1,50 @@
 FirstLoop - turns the MPD218 into a looping controller for Live 12
 (written 6 Dec 2026)
 
-The pads (the same on banks A, B and C; the default layout, see the panel)
+The pads (the default layout; the panel shows and changes it)
+  Pad Bank A: looping
    13  14  15  16       16  loop: press to record, press again to close
     9  10  11  12       15  redo: delete the last loop and record it again
     5   6   7   8       13  save what's playing now as a section
     1   2   3   4       1-8 launch section 1-8
-  Pads 9-12 and 14 do nothing. Only the MPD218 is listened to; the
+  Pad Bank B: helpers
+   13  14  15  16       13/14  select the track to the left / right
+    9  10  11  12       15  mute / unmute the selected track
+                        16  undo (Live's undo)
+                        12  tempo back to what the first loop set
+                        11  metronome on/off
+                         9  stop all clips
+  Pad Bank C: free. FirstLoop leaves these pads alone, so they reach Live
+  as notes and play the selected track when it's armed (a drum rack or an
+  instrument).
+  Pads with no job do nothing. Only the MPD218 is listened to; the
   Maschine, S61 and MicroLab are not affected.
+  The Pad Bank and Control Bank buttons switch the MPD218 itself: it sends
+  other notes (and CCs) for the same pads (and knobs). It doesn't tell Live
+  when you switch, so the panel finds out from the next pad you press or
+  knob you turn. FirstLoop can't switch the bank for you.
+
+The knobs (K1-K6, Control Bank A; B and C are free for your own uses)
+  K1 tempo, 0.5 BPM a step. While the first loop is recording it does
+     nothing (that loop sets the tempo); bank B pad 12 brings back the first
+     loop's tempo. Recorded audio follows the tempo; more than about 10%
+     away from where it was recorded starts to sound stretched.
+  K2 volume, K3 send A, K4 send B: of the selected track (the layer you
+     just recorded is selected, so that's usually the mic or instrument
+     you're playing). Sends A and B go to Live's first two return tracks.
+  K5 pitch of the loop playing on the selected track (else the last loop
+     recorded): 3 steps a semitone. Audio clips use the clip's transpose;
+     MIDI clips get their notes moved.
+  K6 the first macro of the first rack on the selected track. Put an Audio
+     Effect Rack on the mic and map its Macro 1 to whatever you want on a
+     knob (filter, reverb size, dry/wet...).
+  Knobs change things from where they are, not to where the knob points, so
+  nothing jumps when you first touch one. Live's status bar and the panel
+  show the new value.
+  The knobs send CC 3, 9, 12-15 (bank A), 16-21 (B) and 22-27 (C) on channel
+  1 in the MPD218 factory preset; if yours differ, set knob_ccs and
+  knob_channel in settings.json. If the preset sends steps (relative)
+  instead of a position (absolute, 0-127), set "Knobs send" to Steps.
 
 Loops (pad 16)
   The first loop sets the tempo. Press: recording starts on the selected
@@ -52,7 +89,8 @@ Install (once)
      Control Surface = FirstLoop, Input = MPD218, Output = None, and no
      other row using the MPD218.
   2. Restart Live after any change to the script. The status bar shows
-     "FirstLoop: ready (16 loop, 15 redo, 13 save section, 1-8 sections)".
+     "FirstLoop: ready (A16 loop, A15 redo, A13 save section, A1-8 sections,
+     B9, B11-16 helpers)".
 
 Test it outside a jam first
   - First loop on a drum track, then a loop on another track, then a second
@@ -71,16 +109,17 @@ The panel (settings and what FirstLoop is doing)
   or the FirstLoop shortcut opens http://localhost:8218 in a window of its
   own (Chrome or Edge without tabs; --tab for a normal tab): the pad map
   with what each pad does right now (recording, which sections are
-  saved), the tempo and which loop set it, and the settings. Click a pad
-  to give it another job.
+  saved), the knobs and what they would change right now, the tempo and
+  which loop set it, and the settings. The A/B/C tabs switch banks; click a
+  pad or knob to give it another job.
   Save writes settings.json next to this file (not in git; only what
-  differs from the defaults). Live picks most changes up within a second;
-  the pad layout, MIDI channel and trigger type need a Live restart, and
-  the panel says so. Close the tab and the panel stops a minute later.
+  differs from the defaults). Live picks most changes up within a second,
+  knobs included; the pad layout and the MIDI settings need a Live
+  restart, and the panel says so. Close the tab and the panel stops a minute later.
   It needs nothing but Python 3, and Live doesn't need it to run.
   A pad flashes, with its bank letter, when Live gets a press from it, so
   you can see whether a pad reaches Live at all. Pads with no job aren't
-  listened to, so they never flash.
+  listened to, so they never flash. Knobs flash the same way, all of them.
   With Live: FirstLoop opens the panel about 3 s after Live starts, and the
   panel (and its window) closes when Live closes. Turn this off with "Open
   this panel when Live starts". You can still open it any time with the
@@ -98,9 +137,12 @@ The panel (settings and what FirstLoop is doing)
 
 Settings (defaults in settings.py; your changes in settings.json)
   bars 4, tempo range 80-160, move bar 1 on, cancel under 1 s, new track
-  for layers on, mark things in Live on, channel 10, notes, and the pad
-  layout above. A bad value in settings.json is reported in Live's status
-  bar and the panel, and its default is used.
+  for layers on, mark things in Live on, pads on channel 10 as notes, knobs
+  on channel 1 sending a position, and the pad and knob layout above. Pads
+  are named by bank and number (A16, B3); a settings file from before the
+  banks has only numbers, which count as bank A. A bad value in
+  settings.json is reported in Live's status bar and the panel, and its
+  default is used.
 
 Marked in Live (setting "mark things in Live")
   The clip that set the tempo is named "★ first loop (4 bars)" and
@@ -115,3 +157,6 @@ History
   sets the tempo; layers get their own track; section pads.
   Settings file, live reload, status for the panel, browser panel,
   first loop and layer tracks marked in Live.
+  7 Dec 2026: the panel opens with Live and closes with it. Pad banks:
+  helpers on bank B, bank C free for playing. Knobs: tempo, volume, sends,
+  pitch, macro.
