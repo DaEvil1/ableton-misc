@@ -57,6 +57,9 @@ Loops (pad 16)
   As long as the loop that set the tempo exists, the tempo stays put. Delete
   it (with redo, or by hand on any track) and the next loop, on any track,
   sets the tempo again.
+  Messed up while recording? Redo starts over. Deleting the clip (or its
+  track) in Live works too: the recording is forgotten, and the next press
+  of the loop pad records afresh.
   Layers: if the selected track is already playing a loop, pad 16 copies the
   track, empties the copy (also in the arrangement), disarms the original
   and records the new layer on the copy. So "This is the way" layers each
@@ -159,7 +162,10 @@ History
   first loop and layer tracks marked in Live.
   7 Dec 2026: the panel opens with Live and closes with it. Pad banks:
   helpers on bank B, bank C free for playing. Knobs: tempo, volume, sends,
-  pitch, macro. Audio first loops loop again in Live 12 (its warp markers
-  have a "shadow" marker that can't be moved, which made the loop play
-  once); a missed close is sent again; the first loop's name is plain text
-  so the Maschine script doesn't fail on it.
+  pitch, macro. Audio first loops loop, at their own speed, in Live 12:
+  its warp markers end with a "shadow" marker that can't be moved, which
+  made the loop play once, so a warp marker is added at the loop's end
+  instead. Deleting the clip being recorded no longer makes the next press
+  record a new clip that ends up half a second long (999 BPM); a clip that
+  doesn't match the presses keeps the press tempo. The first loop's name
+  is plain text so the Maschine script doesn't fail on it.

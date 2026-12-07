@@ -192,7 +192,7 @@ class FirstLoop(ControlSurface):
             self._polls += 1
             if self._polls == PANEL_DELAY_POLLS and self._cfg['open_panel_with_live']:
                 self._open_panel()
-            for step in (self._check_settings, self._write_status):
+            for step in (self._check_settings, self._check_take, self._write_status):
                 try:
                     step()
                 except Exception:
@@ -225,6 +225,37 @@ class FirstLoop(ControlSurface):
             self._say('settings updated; restart Live to use the new pad layout')
         else:
             self._say('settings updated')
+
+    def _take_gone(self, take, seen_only=False):
+        # True when the clip being recorded, or its track, was deleted in Live.
+        # Until Live makes the clip (during a count-in) the slot is empty but
+        # triggered; seen_only also waits for the clip to have been there.
+        try:
+            if take['track'] not in list(self.song().tracks):
+                return True
+            slot = take['slot']
+            if slot.has_clip:
+                take['seen'] = True
+                return False
+            if _attr(slot, 'is_triggered', False):
+                return False
+        except Exception:
+            return True
+        return take.get('seen', False) or not seen_only
+
+    def _drop_gone_take(self, seen_only=False):
+        # Forget a take whose clip was deleted. Closing it would fire its now
+        # empty slot, which starts a new recording instead of ending one.
+        take = self._take
+        if take is None or 'closed_at' in take or not self._take_gone(take, seen_only):
+            return None
+        self._take = None
+        self._restore_settings()
+        return take
+
+    def _check_take(self):
+        if self._drop_gone_take(seen_only=True) is not None:
+            self._say('the loop being recorded was deleted - press loop to record again')
 
     def _status(self):
         song = self.song()
@@ -399,6 +430,7 @@ class FirstLoop(ControlSurface):
                     return              # still fitting the last loop
                 self._take = None       # stuck: forget it and start fresh
                 self._restore_settings()
+            self._drop_gone_take()      # deleted in Live: this press records again
             if self._take is None:
                 self._start(layer=self._cfg['new_track_for_layers'])
             else:
@@ -418,6 +450,12 @@ class FirstLoop(ControlSurface):
                 self._last = (take['track'], take['slot'])
                 self._take = take = None
                 self._restore_settings()
+            gone = self._drop_gone_take()
+            if gone is not None:
+                # deleted in Live while recording: record it again, like a redo
+                track = gone['track'] if gone['track'] in list(self.song().tracks) else None
+                self._start(track)
+                return
             if take is not None:
                 if 'closed_at' in take:
                     return              # still fitting the loop; a moment later redo works
@@ -801,8 +839,6 @@ class FirstLoop(ControlSurface):
         slot = take['slot']
         if not slot.has_clip or slot.clip.is_recording:
             take['tries'] += 1
-            if take['tries'] == 5 and slot.has_clip:
-                slot.fire()             # Live missed the close; end the recording again
             if take['tries'] < 20:
                 self._later(1, self._finish)
                 return
@@ -818,7 +854,13 @@ class FirstLoop(ControlSurface):
             k = loop_beats / old_len
             # exact tempo from the recorded clip length (the press timing is approximate)
             exact = take['tempo'] * k
-            if abs(song.tempo - exact) > 0.001:
+            if abs(exact / song.tempo - 1.0) > 0.1:
+                # the clip isn't as long as the presses were apart (Live
+                # recorded something else): keep the tempo the presses gave
+                self.log_message('FirstLoop: clip of %.2f beats, expected about %.2f; tempo kept at %.2f'
+                                 % (old_len, loop_beats * take['tempo'] / song.tempo, song.tempo))
+                k = song.tempo / take['tempo']
+            elif abs(song.tempo - exact) > 0.001:
                 song.tempo = max(20.0, min(999.0, exact))
 
             if clip.is_midi_clip:
@@ -870,27 +912,47 @@ class FirstLoop(ControlSurface):
         self._set_loop(clip, loop_beats)
 
     def _scale_audio(self, clip, k, loop_beats):
-        # Stretch the warp markers so the audio keeps its own speed at the new
-        # tempo. The loop stays warped whatever happens: an unwarped clip
-        # can't loop, and plays once.
+        # Recorded audio is warped to the tempo it was recorded at. Re-warp it
+        # so it keeps its own speed at the new tempo: markers move to k times
+        # their beat. Live 12 ends the list with a "shadow" marker that can't
+        # be moved, and a fresh recording often has no other marker after the
+        # start, so a marker is added that pins the loop's end to where the
+        # audio is at that moment. The loop stays warped whatever happens: an
+        # unwarped clip can't loop, and plays once.
         try:
             if not clip.warping:
                 clip.warping = True
-            beats = sorted(m.beat_time for m in clip.warp_markers)
-            for beat in (reversed(beats) if k > 1 else beats):
+            before = _markers(clip)
+            for beat, _ in (reversed(before) if k > 1 else before):
                 if beat <= 1e-6:
                     continue
-                try:
-                    clip.move_warp_marker(beat, beat * (k - 1.0))
-                except RuntimeError:
-                    if beat != beats[-1]:
-                        raise
-                    # Live 12's shadow marker past the end of the audio: it
-                    # can't be moved, and needn't be
+                if beat == before[-1][0]:
+                    continue            # the shadow marker; Live won't move it
+                clip.move_warp_marker(beat, beat * (k - 1.0))
+            self._pin_marker(clip, before[0], 60.0 / self.song().tempo, loop_beats)
+            self.log_message('FirstLoop: warp markers (beat@seconds) %s -> %s'
+                             % (_markers_text(before), _markers_text(_markers(clip))))
         except Exception:
             self.log_message(traceback.format_exc())
             self._say('audio loop not fitted to the new tempo; it may sound stretched (details in Log.txt)')
         self._set_loop(clip, loop_beats)
+
+    def _pin_marker(self, clip, first, spb, loop_beats):
+        # A marker at the loop's end, on the audio played at spb seconds a
+        # beat from the first marker. If Live won't have it there (past the
+        # shadow marker), one halfway does the same for the stretch before it.
+        b0, s0 = first
+        now = _markers(clip)
+        if any(abs(b - loop_beats) < 1e-3 for b, _ in now):
+            return                      # the moved markers already put it there
+        last = now[-1][0]
+        for beat in (loop_beats, b0 + (min(loop_beats, last) - b0) / 2.0):
+            try:
+                clip.add_warp_marker(Live.Clip.WarpMarker(beat_time=beat, sample_time=s0 + (beat - b0) * spb))
+                return
+            except RuntimeError:
+                self.log_message(traceback.format_exc())
+        raise RuntimeError('no warp marker could be added')
 
 
 def _launch_panel(live_pid):
@@ -912,6 +974,14 @@ def _name(obj):
         return obj.name
     except Exception:       # deleted in Live meanwhile
         return None
+
+
+def _markers(clip):
+    return sorted((m.beat_time, m.sample_time) for m in clip.warp_markers)
+
+
+def _markers_text(markers):
+    return ', '.join('%.3f@%.3fs' % m for m in markers)
 
 
 def _attr(obj, name, default=None):
