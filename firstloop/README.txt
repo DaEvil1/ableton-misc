@@ -145,7 +145,7 @@ Settings (defaults in settings.py; your changes in settings.json)
   default is used.
 
 Marked in Live (setting "mark things in Live")
-  The clip that set the tempo is named "★ first loop (4 bars)" and
+  The clip that set the tempo is named ">> first loop (4 bars)" and
   coloured yellow; layer tracks are numbered: Mic - Clean, Mic - Clean 2, 3.
 
 While the first loop is recording, launch quantization and record
@@ -159,4 +159,7 @@ History
   first loop and layer tracks marked in Live.
   7 Dec 2026: the panel opens with Live and closes with it. Pad banks:
   helpers on bank B, bank C free for playing. Knobs: tempo, volume, sends,
-  pitch, macro.
+  pitch, macro. Audio first loops loop again in Live 12 (its warp markers
+  have a "shadow" marker that can't be moved, which made the loop play
+  once); a missed close is sent again; the first loop's name is plain text
+  so the Maschine script doesn't fail on it.

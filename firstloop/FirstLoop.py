@@ -448,6 +448,11 @@ class FirstLoop(ControlSurface):
             self._say('select the audio or MIDI track to loop first')
             return
         if layer and track.playing_slot_index >= 0:
+            playing = track.clip_slots[track.playing_slot_index]
+            if playing.has_clip and playing.clip.is_recording:
+                playing.fire()          # Live can't copy a track while it records
+                self._say('"%s" was still recording - stopped it; press again for a new layer' % track.name)
+                return
             track = self._new_layer_track(track)
             slot = None
         if not track.arm:
@@ -796,6 +801,8 @@ class FirstLoop(ControlSurface):
         slot = take['slot']
         if not slot.has_clip or slot.clip.is_recording:
             take['tries'] += 1
+            if take['tries'] == 5 and slot.has_clip:
+                slot.fire()             # Live missed the close; end the recording again
             if take['tries'] < 20:
                 self._later(1, self._finish)
                 return
@@ -836,7 +843,8 @@ class FirstLoop(ControlSurface):
     def _mark_first(self, clip, bars):
         # make the tempo-setting loop easy to spot in the session view
         try:
-            clip.name = '★ first loop (%d bars)' % bars    # ★ is a star
+            # plain ASCII: the Maschine script fails on a clip name like '★'
+            clip.name = '>> first loop (%d bars)' % bars
             clip.color = FIRST_LOOP_COLOR
         except Exception:
             self.log_message(traceback.format_exc())
@@ -862,19 +870,27 @@ class FirstLoop(ControlSurface):
         self._set_loop(clip, loop_beats)
 
     def _scale_audio(self, clip, k, loop_beats):
+        # Stretch the warp markers so the audio keeps its own speed at the new
+        # tempo. The loop stays warped whatever happens: an unwarped clip
+        # can't loop, and plays once.
         try:
             if not clip.warping:
                 clip.warping = True
-            markers = sorted(clip.warp_markers, key=lambda m: m.beat_time, reverse=(k > 1))
-            for m in markers:
-                if m.beat_time > 1e-6:
-                    clip.move_warp_marker(m.beat_time, m.beat_time * (k - 1.0))
-            self._set_loop(clip, loop_beats)
+            beats = sorted(m.beat_time for m in clip.warp_markers)
+            for beat in (reversed(beats) if k > 1 else beats):
+                if beat <= 1e-6:
+                    continue
+                try:
+                    clip.move_warp_marker(beat, beat * (k - 1.0))
+                except RuntimeError:
+                    if beat != beats[-1]:
+                        raise
+                    # Live 12's shadow marker past the end of the audio: it
+                    # can't be moved, and needn't be
         except Exception:
             self.log_message(traceback.format_exc())
-            # fall back: play the recording at its own speed
-            clip.warping = False
-            self._say('audio loop left unwarped (warp markers could not be moved)')
+            self._say('audio loop not fitted to the new tempo; it may sound stretched (details in Log.txt)')
+        self._set_loop(clip, loop_beats)
 
 
 def _launch_panel(live_pid):
