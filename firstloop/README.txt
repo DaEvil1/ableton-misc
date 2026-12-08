@@ -66,8 +66,29 @@ Loops (pad 16)
   get their own track without you copying anything. With a Komplete Kontrol
   instrument the copy takes about a second to load.
   A second press within 1 second cancels the take.
-  Arrangement recording can run the whole time, so playing before the first
-  loop is kept. Audio tracks work too (mic, FP-90X), but are less tested.
+  Audio tracks work too (mic, FP-90X), but are less tested.
+
+Arrangement Record (to keep what you hear)
+  Turn on Arrangement Record before you start and leave it on: the
+  arrangement keeps what you play and what the loops play, as it sounds.
+  - Every take is kept there: the ones you threw away with redo, the ones
+    you deleted in the session, and what you played on an armed track
+    between loops. Deleting a session clip never takes it out of the
+    arrangement; what it played up to then stays.
+  - The tempo the first loop sets is in the arrangement's tempo lane.
+  - Layers are kept on their own tracks, from when they start recording.
+  - Live writes it all into the arrangement when Arrangement Record stops,
+    so you see the clips only then.
+  - Moving bar 1 when the first loop closes skips the song ahead by up to a
+    bar, so the arrangement has that much silence there (once per first
+    loop). Select it and use Delete Time (Ctrl+Shift+Delete) to close it,
+    or turn off "Move bar 1" (then layers and sections can be out of step
+    with the first loop).
+  - A layer's track is a copy, and Live copies the original's take lanes
+    with it; FirstLoop can't empty those. They don't play, and you only see
+    them if you show that track's take lanes.
+  - Tested with audio tracks; MIDI tracks should behave the same but
+    haven't been tried.
 
 Redo (pad 15)
   Listen to a loop as long as you like; if it isn't right, press 15. The
@@ -102,6 +123,8 @@ Test it outside a jam first
     the loop hiccup when the bar grid moves? If it does, turn off
     "Move bar 1 to where the loop closes" in the panel.
   - Open the panel and check it follows along.
+  - With Arrangement Record on, play a few loops, then turn it off and look
+    at the arrangement (python tools/arrangement_test.py does this too).
   - Save two sections and switch between them.
   If something goes wrong, the status bar says so and the details are in
   Log.txt; just ask Claude to look. Tests: python tests/test_firstloop.py
@@ -171,3 +194,11 @@ History
   Live has started recording it (it waits for the launch quantization line)
   cancels it, instead of Live recording on until stopped by hand. The first loop's name
   is plain text so the Maschine script doesn't fail on it.
+  8 Dec 2026: Arrangement Record keeps it all. With it on, the first press
+  on a track that wasn't armed did nothing (Live doesn't record at once on
+  a track armed in the same moment), so the second press started the take;
+  Arrangement Record is now off while arming and launching. Moving bar 1
+  stopped the arrangement keeping anything after it; Arrangement Record is
+  switched off and on after the jump, and the tempo is set after it. A take
+  thrown away with redo is deleted while it records, so the arrangement
+  keeps it.

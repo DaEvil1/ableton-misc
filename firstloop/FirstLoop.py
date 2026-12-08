@@ -461,9 +461,8 @@ class FirstLoop(ControlSurface):
                 if 'closed_at' in take:
                     return              # still fitting the loop; a moment later redo works
                 # redo while recording: throw this take away and start over
-                take['slot'].stop()
                 self._take = None
-                self._later(2, self._delete_cancelled, take['slot'])
+                self._throw_away(take['slot'])
                 self._start(take['track'], set_tempo=take['set_tempo'])
             elif self._last is not None:
                 track, slot = self._last
@@ -494,15 +493,30 @@ class FirstLoop(ControlSurface):
                 return
             track = self._new_layer_track(track)
             slot = None
-        if not track.arm:
-            track.arm = True
+        armed_now = not track.arm
         if slot is None or slot.has_clip:
             slot = self._target_slot(track)
         if set_tempo is None:
             set_tempo = not self._first_exists()
         if set_tempo:
             self._save_settings()   # start and stop exactly on the presses
-        slot.fire()
+        # With Arrangement Record on, Live doesn't start recording at once on
+        # a track armed in the same moment: the press does nothing (seen in
+        # Live 12.4). Arrangement Record is off while arming and launching,
+        # and on again straight after: that records, and the arrangement
+        # keeps it. Only for a launch that starts at once; one that waits for
+        # the quantization line records anyway, and would be cancelled by it.
+        immediate = set_tempo or song.clip_trigger_quantization == Live.Song.Quantization.q_no_q
+        around = armed_now and immediate and bool(getattr(song, 'record_mode', False))
+        if around:
+            song.record_mode = False
+        try:
+            if armed_now:
+                track.arm = True
+            slot.fire()
+        finally:
+            if around:
+                song.record_mode = True
         self._take = {
             'set_tempo': set_tempo,
             'track': track,
@@ -583,18 +597,46 @@ class FirstLoop(ControlSurface):
         take['closed_at'] = time.time()
 
         slot.fire()                     # end recording, clip starts looping now
-        song.tempo = tempo
         if self._cfg['align_grid']:
             bpb = self._beats_per_bar()
             now = song.current_song_time
             target = math.ceil(now / bpb - 1e-6) * bpb
             if target - now > 1e-3:
+                arranging = bool(getattr(song, 'record_mode', False))
                 song.current_song_time = target
+                if arranging:
+                    self._keep_arranging()
                 if slot.has_clip and not slot.clip.is_recording:
                     slot.clip.fire()    # restart the loop on the new bar 1
+        song.tempo = tempo              # after the jump, so Arrangement Record keeps it
         take['tries'] = 0
         self._later(1, self._finish)
         self._say('%d bars at %.2f BPM' % (bars, tempo))
+
+    def _keep_arranging(self):
+        # Moving the song position stops Arrangement Record from keeping
+        # anything after it, though its button stays lit (seen in Live 12.4);
+        # switching it off and on again records on from the new bar 1. The
+        # arrangement then skips the bit of a bar the jump skipped.
+        song = self.song()
+        try:
+            song.record_mode = False
+            song.record_mode = True
+        except Exception:
+            self.log_message(traceback.format_exc())
+
+    def _throw_away(self, slot):
+        # a take that is still recording is deleted as it records, like
+        # deleting it by hand; Arrangement Record keeps what was played (seen
+        # in Live 12.4)
+        try:
+            if slot.has_clip and slot.clip.is_recording:
+                slot.delete_clip()
+                return
+        except Exception:
+            self.log_message(traceback.format_exc())
+        slot.stop()
+        self._later(2, self._delete_cancelled, slot)
 
     def _cancel_launch(self, track, slot):
         # Stopping the empty slot doesn't cancel its pending recording (seen

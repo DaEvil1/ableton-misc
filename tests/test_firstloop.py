@@ -444,6 +444,79 @@ def test_later_loops_keep_tempo_and_quantization():
     assert keys.clip_slots[0].has_clip
 
 
+def test_arrangement_record_goes_on_after_bar_1_moves():
+    # moving the song position stops Live's Arrangement Record from keeping
+    # anything; FirstLoop switches it off and on after the jump, and sets
+    # the tempo after it so the arrangement has the new tempo
+    song, fl = setup()
+    song.record_mode = True
+    seen = []
+
+    class Watch(type(song)):
+        def __setattr__(self, name, value):
+            if name in ('record_mode', 'current_song_time', 'tempo') and hasattr(self, 'record_mode'):
+                seen.append(name if name != 'record_mode' else 'record_mode=%s' % value)
+            object.__setattr__(self, name, value)
+    song.__class__ = Watch
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 7.3)
+    seen.clear()
+    press(fl, song, 16)
+    assert seen[:4] == ['current_song_time', 'record_mode=False', 'record_mode=True', 'tempo'], seen
+    assert song.record_mode
+
+
+def test_arming_a_track_to_record_at_once_with_arrangement_record_on():
+    # Live doesn't record at once on a track armed in the same moment while
+    # Arrangement Record is on; it is off while arming and launching
+    song, fl = setup()
+    song.record_mode = True
+    seen = []
+
+    class Watch(type(song)):
+        def __setattr__(self, name, value):
+            if name == 'record_mode' and hasattr(self, 'record_mode'):
+                seen.append(value)
+            object.__setattr__(self, name, value)
+    song.__class__ = Watch
+    drums = song.tracks[0]
+    slot = drums.clip_slots[0]
+    fire = slot.fire
+    slot.fire = lambda: (seen.append('fire, armed %s' % drums.arm), fire())
+    press(fl, song, 16, drums)
+    assert seen == [False, 'fire, armed True', True] and song.record_mode
+    slot.fire = fire
+    seen.clear()
+    press(fl, song, 15)                     # redo: the track is armed already
+    assert seen == []
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    seen.clear()
+    keys = song.tracks[2]
+    press(fl, song, 16, keys)               # waits for the bar line: left alone
+    assert keys.arm and seen == []
+
+
+def test_without_arrangement_record_the_jump_leaves_it_alone():
+    song, fl = setup()
+    song.record_mode = False
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 7.3); press(fl, song, 16)
+    assert song.record_mode is False
+
+
+def test_redo_deletes_a_take_while_it_records():
+    # so Arrangement Record keeps it, as when deleting it by hand
+    song, fl = setup()
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 3)
+    slot = fl._take['slot']
+    first = slot.clip
+    stopped = []
+    slot.stop = lambda: stopped.append(1)
+    press(fl, song, 15)
+    assert all(s.clip is not first for s in drums.clip_slots) and not stopped and fl._take is not None
+
+
 def test_cancel_and_redo():
     song, fl = setup()
     keys = song.tracks[2]
@@ -453,11 +526,13 @@ def test_cancel_and_redo():
     settle(fl, song)
     assert not any(s.has_clip for s in keys.clip_slots)
     press(fl, song, 16, keys)
-    first = fl._take['slot']
+    first = fl._take['slot'].clip
     play(song, 2)
     press(fl, song, 15)                     # redo while recording
     settle(fl, song)
-    assert not first.has_clip and fl._take is not None and len(song.tracks) == 3
+    # the take is gone; the new one may record in the same, now empty, slot
+    assert all(s.clip is not first for s in keys.clip_slots)
+    assert fl._take is not None and fl._take['slot'].clip is not first and len(song.tracks) == 3
 
 
 def test_deleting_the_first_loop_lets_any_track_set_the_tempo():
