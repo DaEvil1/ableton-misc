@@ -59,29 +59,27 @@ class Clip:
 
 
 class AudioClip(Clip):
-    """Audio recorded at `tempo`, as Live 12 has it: a warp marker at the
-    start (end_marker: also one at the end of the audio), and a shadow marker
-    at the end of the audio that can't be moved. Live works the shadow out
-    from the last real marker; strict: it is stored instead, and Live refuses
-    markers that cross another one or lie past the shadow marker."""
+    """Audio recorded at `tempo`, as Live 12.4 has it (seen with LiveProbe):
+    a warp marker at the start, and a shadow marker 1/32 beat after the last
+    real marker that plays on at the recording tempo and can't be moved.
+    Markers past the end of the audio are refused, and the audio ends a
+    little before the clip's loop_end says. end_marker: also a real marker
+    at the end of the audio; refuse: no marker can be added."""
     is_midi_clip = False
+    sample_rate = 44100
 
-    def __init__(self, tempo, end_marker=False, strict=False):
+    def __init__(self, tempo, end_marker=False, refuse=False):
         Clip.__init__(self)
-        self.warping, self.tempo, self.end, self.strict = True, tempo, end_marker, strict
+        self.warping, self.tempo, self.end, self.refuse = True, tempo, end_marker, refuse
         self.real = None                    # [beat, seconds into the audio]
 
     def markers(self):
         if self.real is None:               # made when the recording ends
-            self.secs = self.loop_end * 60.0 / self.tempo
-            self.real = [[0.0, 0.0]] + ([[self.loop_end, self.secs]] if self.end else [])
-            self.stored = self.shadow()
-        return self.real + [self.stored if self.strict else self.shadow()]
-
-    def shadow(self):
-        (b1, s1), (b2, s2) = ([[0.0, 0.0]] + self.real)[-2:]
-        spb = (s2 - s1) / (b2 - b1) if b2 > b1 else 60.0 / self.tempo
-        return [b2 + (self.secs - s2) / spb + 0.03125, self.secs + 0.03125 * spb]
+            self.secs = self.loop_end * 60.0 / self.tempo - 0.002
+            self.sample_length = int(self.secs * self.sample_rate)
+            self.real = [[0.0, 0.0]] + ([[self.secs * self.tempo / 60.0, self.secs]] if self.end else [])
+        b, s = self.real[-1]
+        return self.real + [[b + 0.03125, s + 0.03125 * 60.0 / self.tempo]]
 
     @property
     def warp_markers(self):
@@ -92,14 +90,13 @@ class AudioClip(Clip):
         i = [b for b, _ in m].index(beat)
         if i == len(m) - 1:
             raise RuntimeError("The shadow marker can't be moved.")
-        if self.strict and beat + distance >= m[i + 1][0]:
-            raise RuntimeError('Warp markers cannot cross.')
         self.real[i][0] = beat + distance
         self.real.sort()
 
     def add_warp_marker(self, marker):
-        if self.strict and marker.beat_time >= self.markers()[-1][0]:
-            raise RuntimeError('Invalid warp marker position.')
+        self.markers()
+        if self.refuse or marker.sample_time > self.sample_length / float(self.sample_rate):
+            raise RuntimeError('Warp marker sample time is out of range.')
         self.real.append([marker.beat_time, marker.sample_time])
         self.real.sort()
 
@@ -157,6 +154,9 @@ class Track:
 
     def delete_clip(self, clip):
         self.arrangement_clips.remove(clip)
+
+    def stop_all_clips(self):
+        self.stopped = True
 
 
 class Scene:
@@ -305,24 +305,54 @@ def record_audio(tempo, **kw):
 
 def test_first_audio_loop_keeps_its_speed():
     # recorded slower and faster than it ends up, with and without a real
-    # marker at the end, and with Live refusing markers past the shadow one
-    for tempo in (150.0, 100.0, 999.0):
-        for kw in ({}, {'end_marker': True}, {'strict': True}):
+    # marker at the end of the audio
+    for tempo in (150.0, 100.0, 117.5, 999.0):
+        for kw in ({}, {'end_marker': True}):
             song, fl, clip = record_audio(tempo, **kw)
             assert abs(song.tempo - 120.0) < 1e-6, (tempo, kw)
             assert clip.warping and clip.looping and clip.loop_end == 16.0
             assert not any('not fitted' in m for m in fl.msgs), (tempo, kw, fl.msgs[-1])
-            # the audio plays at its own speed: 0.5 s a beat at 120 BPM
-            upto = 16.0 if not kw.get('strict') or tempo > 120 else 6.0
-            for beat in (1.0, upto / 2, upto):
-                assert abs(clip.seconds_at(beat) - beat * 0.5) < 1e-6, (tempo, kw, beat, clip.markers())
+            # the audio plays at its own speed, 0.5 s a beat at 120 BPM, to
+            # within a few ms at the loop's end
+            for beat, within in ((1.0, 1e-6), (8.0, 1e-6), (15.9, 1e-6), (16.0, 0.01)):
+                assert abs(clip.seconds_at(beat) - beat * 0.5) < within, (tempo, kw, beat, clip.markers())
 
 
-def test_audio_loop_still_loops_when_markers_wont_move():
-    song, fl, clip = record_audio(100.0, end_marker=True, strict=True)
+def test_audio_loop_still_loops_when_no_marker_can_be_added():
+    song, fl, clip = record_audio(100.0, refuse=True)
     assert clip.warping and clip.looping and clip.loop_end == 16.0
     assert any('not fitted to the new tempo' in m for m in fl.msgs)
     assert fl._take is None and song.clip_trigger_quantization == 'q_bar'
+
+
+def test_a_close_before_live_starts_recording_cancels():
+    # Live waits for the 4-bar line; stopping the empty slot wouldn't cancel
+    # that, a stop of the track does
+    song, fl = setup()
+    drums, _, keys = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    slot = keys.clip_slots[0]
+    slot.fire = lambda: setattr(slot, 'is_triggered', True)
+    press(fl, song, 16, keys); play(song, 4)
+    assert press(fl, song, 16).startswith('FirstLoop: cancelled - Live had not started recording yet')
+    assert getattr(keys, 'stopped', False) and fl._take is None and slot.clip is None
+
+
+def test_cancelling_a_pending_loop_keeps_the_loop_playing_on_its_track():
+    # layers on the same track: relaunching the playing loop replaces the
+    # pending recording, a stop would stop the loop too
+    song, fl = setup(settings={'new_track_for_layers': False})
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    playing = drums.clip_slots[0]
+    fired = []
+    playing.clip.fire = lambda: fired.append(1)
+    playing.fire = lambda: fired.append(1)
+    slot = drums.clip_slots[1]
+    slot.fire = lambda: setattr(slot, 'is_triggered', True)
+    press(fl, song, 16, drums); play(song, 4)
+    assert press(fl, song, 16).startswith('FirstLoop: cancelled - Live had not started recording yet')
+    assert fired and not getattr(drums, 'stopped', False)
 
 
 def test_a_clip_shorter_than_the_presses_keeps_the_press_tempo():

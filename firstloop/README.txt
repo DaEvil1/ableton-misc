@@ -167,5 +167,7 @@ History
   made the loop play once, so a warp marker is added at the loop's end
   instead. Deleting the clip being recorded no longer makes the next press
   record a new clip that ends up half a second long (999 BPM); a clip that
-  doesn't match the presses keeps the press tempo. The first loop's name
+  doesn't match the presses keeps the press tempo. Closing a loop before
+  Live has started recording it (it waits for the launch quantization line)
+  cancels it, instead of Live recording on until stopped by hand. The first loop's name
   is plain text so the Maschine script doesn't fail on it.

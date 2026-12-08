@@ -38,6 +38,7 @@ PANEL_DELAY_POLLS = 6      # open the panel about 3 s after Live loads FirstLoop
 TEMPO_STEP = 0.5           # BPM per knob step
 PITCH_STEPS = 3            # knob steps per semitone
 TURN_STATUS_GAP = 0.1      # seconds; a turning knob updates the status at most this often
+AUDIO_END_MARGIN = 0.005   # seconds; the end warp marker stays this far inside the audio
 
 
 def create_instance(c_instance):
@@ -557,6 +558,16 @@ class FirstLoop(ControlSurface):
             self._say('cancelled')
             return
 
+        if not (slot.has_clip and slot.clip.is_recording):
+            # Live hasn't started recording yet: it waits for the launch
+            # quantization line (or a count-in). It would ignore this press
+            # and then record until stopped by hand, so cancel instead.
+            self._cancel_launch(take['track'], slot)
+            self._take = None
+            self._later(2, self._delete_cancelled, slot)
+            self._say('cancelled - Live had not started recording yet (it starts on the launch quantization line)')
+            return
+
         if not take['set_tempo']:
             # a later loop: the tempo is already set, so Live ends the
             # recording on the bar line as usual and the clip loops
@@ -584,6 +595,21 @@ class FirstLoop(ControlSurface):
         take['tries'] = 0
         self._later(1, self._finish)
         self._say('%d bars at %.2f BPM' % (bars, tempo))
+
+    def _cancel_launch(self, track, slot):
+        # Stopping the empty slot doesn't cancel its pending recording (seen
+        # in Live 12.4); a newer launch on the same track replaces it: the
+        # loop already playing there, else a stop of the track.
+        try:
+            slots = list(track.clip_slots)
+            i = track.playing_slot_index
+            if 0 <= i < len(slots) and slots[i] != slot and slots[i].has_clip:
+                slots[i].fire()
+            else:
+                track.stop_all_clips()
+        except Exception:
+            self.log_message(traceback.format_exc())
+            slot.stop()
 
     def _fit(self, secs):
         bpb = self._beats_per_bar()
@@ -939,14 +965,19 @@ class FirstLoop(ControlSurface):
 
     def _pin_marker(self, clip, first, spb, loop_beats):
         # A marker at the loop's end, on the audio played at spb seconds a
-        # beat from the first marker. If Live won't have it there (past the
-        # shadow marker), one halfway does the same for the stretch before it.
+        # beat from the first marker. Live's shadow marker sits 1/32 beat
+        # after the last real marker and plays on at the tempo the audio was
+        # recorded at, so the marker goes as near the loop's end as Live
+        # allows: inside the audio ("sample time is out of range" past it).
         b0, s0 = first
-        now = _markers(clip)
-        if any(abs(b - loop_beats) < 1e-3 for b, _ in now):
+        if any(abs(b - loop_beats) < 1e-3 for b, _ in _markers(clip)):
             return                      # the moved markers already put it there
-        last = now[-1][0]
-        for beat in (loop_beats, b0 + (min(loop_beats, last) - b0) / 2.0):
+        end = loop_beats
+        audio = _audio_seconds(clip)
+        if audio is not None:
+            end = min(end, b0 + (audio - AUDIO_END_MARGIN - s0) / spb)
+        for frac in (1.0, 0.999, 0.99, 0.95):
+            beat = b0 + (end - b0) * frac
             try:
                 clip.add_warp_marker(Live.Clip.WarpMarker(beat_time=beat, sample_time=s0 + (beat - b0) * spb))
                 return
@@ -974,6 +1005,16 @@ def _name(obj):
         return obj.name
     except Exception:       # deleted in Live meanwhile
         return None
+
+
+def _audio_seconds(clip):
+    # how long the recorded audio is, or None if Live doesn't say
+    try:
+        if clip.sample_length > 0 and clip.sample_rate > 0:
+            return float(clip.sample_length) / clip.sample_rate
+    except Exception:
+        pass
+    return None
 
 
 def _markers(clip):
