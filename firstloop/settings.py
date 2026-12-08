@@ -1,6 +1,6 @@
 # FirstLoop settings: the defaults, the settings file and how it is checked.
 #
-# Used by FirstLoop.py inside Live and by panel.pyw outside it, so this file
+# Used by FirstLoop.py inside Live and by panel.py outside it, so this file
 # must stay plain Python with nothing from Live.
 #
 # settings.json (next to this file, not in git) holds only what you changed;
@@ -15,27 +15,61 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(HERE, 'settings.json')
-# FirstLoop writes what it is doing here; panel.pyw shows it
+# FirstLoop writes what it is doing here; panel.py shows it
 STATUS_PATH = os.path.join(tempfile.gettempdir(), 'FirstLoop', 'status.json')
 
-ROLES = ('loop', 'redo', 'save_section', 'section')
+# what a pad can do; the first four are the looping itself
+ROLES = ('loop', 'redo', 'save_section', 'section',
+         'undo', 'mute', 'prev_track', 'next_track', 'stop_clips', 'metronome', 'tempo_reset')
 ROLE_NAMES = {
     'loop': 'Loop',
     'redo': 'Redo',
     'save_section': 'Save section',
     'section': 'Section',
+    'undo': 'Undo',
+    'mute': 'Mute selected track',
+    'prev_track': 'Select track to the left',
+    'next_track': 'Select track to the right',
+    'stop_clips': 'Stop all clips',
+    'metronome': 'Metronome on/off',
+    'tempo_reset': "Back to the first loop's tempo",
 }
 
-# MPD218 pads (factory preset), the same on banks A, B and C:
+# what a knob can do
+KNOB_ROLES = ('tempo', 'volume', 'send_a', 'send_b', 'pitch', 'macro')
+KNOB_NAMES = {
+    'tempo': 'Tempo',
+    'volume': 'Volume (selected track)',
+    'send_a': 'Send A (selected track)',
+    'send_b': 'Send B (selected track)',
+    'pitch': 'Pitch of the loop',
+    'macro': 'Macro 1 (selected track)',
+}
+
+BANKS = 'ABC'
+
+# MPD218 pads (factory preset). The Pad Bank button switches between A, B
+# and C; the MPD218 then sends other notes for the same pads, so each bank
+# can do different things. Pads are named by bank and number, A1-C16:
 #   13  14  15  16
 #    9  10  11  12
 #    5   6   7   8
 #    1   2   3   4
+# Bank C is left free for playing an instrument or drum rack with the pads.
 DEFAULTS = {
     'trigger_type': 'note',     # 'note' (pads, keys) or 'cc' (buttons sending CC)
     'channel': 10,              # 1-16; MPD218 pads send on channel 10
-    'pads': dict([('16', 'loop'), ('15', 'redo'), ('13', 'save_section')]
-                 + [(str(n), 'section') for n in range(1, 9)]),
+    'pads': dict([('A16', 'loop'), ('A15', 'redo'), ('A13', 'save_section')]
+                 + [('A%d' % n, 'section') for n in range(1, 9)]
+                 + [('B16', 'undo'), ('B15', 'mute'), ('B13', 'prev_track'), ('B14', 'next_track'),
+                    ('B12', 'tempo_reset'), ('B11', 'metronome'), ('B9', 'stop_clips')]),
+    # the six knobs, K1-K6, on control banks A, B and C
+    'knobs': {'A1': 'tempo', 'A2': 'volume', 'A3': 'send_a', 'A4': 'send_b',
+              'A5': 'pitch', 'A6': 'macro'},
+    'knob_mode': 'absolute',    # what the knobs send: 'absolute' (0-127) or 'relative' (steps)
+    'knob_channel': 1,          # 1-16; MPD218 knobs send on channel 1
+    # the CC each knob sends: K1-K6 on bank A, then B, then C (MPD218 factory preset)
+    'knob_ccs': [3, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
     'bars': 4,                  # how many bars the first loop counts as
     'bpm_min': 80.0,            # if the tempo lands outside this range,
     'bpm_max': 160.0,           # the bar count is halved or doubled
@@ -43,13 +77,20 @@ DEFAULTS = {
     'cancel_under_seconds': 1.0,  # a second press sooner than this cancels the take
     'new_track_for_layers': True,  # a loop on a track already playing one goes on a copy
     'name_in_live': True,       # mark the tempo-setting clip, number the layer tracks
+    'open_panel_with_live': True,  # open panel.py's window when Live starts; it closes with Live
 }
 
 # changing these only takes effect when Live restarts
-RESTART_KEYS = ('trigger_type', 'channel', 'pads')
+RESTART_KEYS = ('trigger_type', 'channel', 'pads', 'knob_channel', 'knob_ccs')
+
+_CHOICES = {
+    'trigger_type': ('note', 'cc'),
+    'knob_mode': ('absolute', 'relative'),
+}
 
 _RANGES = {
     'channel': (1, 16),
+    'knob_channel': (1, 16),
     'bars': (1, 64),
     'bpm_min': (20.0, 999.0),
     'bpm_max': (20.0, 999.0),
@@ -57,9 +98,35 @@ _RANGES = {
 }
 
 
+def pad_key(key):
+    """'A16' -> ('A', 16); None if key is not a pad name. A bare number is
+    a pad on bank A (settings files from before the banks)."""
+    key = str(key).strip().upper()
+    bank, num = (key[:1], key[1:]) if key[:1] in BANKS else ('A', key)
+    if not num.isdigit():
+        return None
+    n = int(num)
+    return (bank, n) if 1 <= n <= 16 else None
+
+
+def knob_key(key):
+    """'A3' -> ('A', 3); None if key is not a knob name."""
+    key = str(key).strip().upper()
+    if key[:1] not in BANKS or not key[1:].isdigit():
+        return None
+    n = int(key[1:])
+    return (key[:1], n) if 1 <= n <= 6 else None
+
+
+def sort_key(key):
+    """Bank A first, then by number: A1, A2, ..., B1, ..."""
+    bank, n = pad_key(key)
+    return BANKS.index(bank), n
+
+
 def section_pads(pads):
-    """Section pads in pad order: the first is section 1."""
-    return sorted(int(p) for p, role in pads.items() if role == 'section')
+    """Section pads in bank and pad order: the first is section 1."""
+    return sorted((p for p, role in pads.items() if role == 'section'), key=sort_key)
 
 
 def check(raw):
@@ -80,11 +147,24 @@ def check(raw):
             if pads is not None:
                 out['pads'] = pads
             continue
-        if key == 'trigger_type':
-            if value in ('note', 'cc'):
+        if key == 'knobs':
+            knobs, knob_problems = _check_knobs(value)
+            problems += knob_problems
+            if knobs is not None:
+                out['knobs'] = knobs
+            continue
+        if key == 'knob_ccs':
+            if (isinstance(value, list) and len(value) == 18
+                    and all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 127 for v in value)):
+                out[key] = list(value)
+            else:
+                problems.append('knob_ccs must be 18 CC numbers 0-127 (K1-K6 on banks A, B, C)')
+            continue
+        if key in _CHOICES:
+            if value in _CHOICES[key]:
                 out[key] = value
             else:
-                problems.append('trigger_type must be "note" or "cc"')
+                problems.append('%s must be %s' % (key, ' or '.join('"%s"' % c for c in _CHOICES[key])))
             continue
         if isinstance(default, bool):
             if isinstance(value, bool):
@@ -112,20 +192,32 @@ def check(raw):
 
 def _check_pads(value):
     if not isinstance(value, dict):
-        return None, ['pads must map pad numbers to roles']
+        return None, ['pads must map pad names (A1-C16) to roles']
     pads, problems = {}, []
     for pad, role in value.items():
-        try:
-            n = int(pad)
-        except (TypeError, ValueError):
-            n = 0
-        if not 1 <= n <= 16:
-            problems.append('pad "%s" is not a pad number 1-16' % pad)
+        key = pad_key(pad)
+        if key is None:
+            problems.append('pad "%s" is not a pad name A1-C16' % pad)
         elif role not in ROLES:
-            problems.append('pad %d: unknown role "%s"' % (n, role))
+            problems.append('pad %s%d: unknown role "%s"' % (key + (role,)))
         else:
-            pads[str(n)] = role
+            pads['%s%d' % key] = role
     return pads, problems
+
+
+def _check_knobs(value):
+    if not isinstance(value, dict):
+        return None, ['knobs must map knob names (A1-C6) to what they do']
+    knobs, problems = {}, []
+    for knob, role in value.items():
+        key = knob_key(knob)
+        if key is None:
+            problems.append('knob "%s" is not a knob name A1-C6' % knob)
+        elif role not in KNOB_ROLES:
+            problems.append('knob %s%d: unknown role "%s"' % (key + (role,)))
+        else:
+            knobs['%s%d' % key] = role
+    return knobs, problems
 
 
 def load(path=None):

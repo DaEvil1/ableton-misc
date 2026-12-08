@@ -77,6 +77,66 @@ def test_a_second_panel_cannot_take_the_port():
         server.shutdown()
 
 
+def test_pid_alive():
+    import subprocess
+    assert P.pid_alive(os.getpid())
+    done = subprocess.run([sys.executable, '-c', 'import os; print(os.getpid())'],
+                          capture_output=True, text=True)
+    assert not P.pid_alive(int(done.stdout))
+
+
+def test_closes_with_live():
+    import subprocess
+    server, url = start()
+    try:
+        assert not server.should_close()                # nobody waiting on it yet
+        live = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        code, body = post(url + '/api/attach', {'live_pid': live.pid})
+        assert code == 200 and body == {'page_open': False}
+        get(url + '/api/state')                          # a page polls
+        assert post(url + '/api/attach', {'live_pid': live.pid})[1] == {'page_open': True}
+        now = time.time()
+        S.write_json(server.status_path, {'running': True, 'time': now})
+        assert not server.should_close(now + 3600)       # Live is open: no idle exit
+        S.write_json(server.status_path, {'running': False, 'time': now})
+        assert not server.should_close(now)              # FirstLoop restarting? wait a bit
+        assert server.should_close(now + P.STOPPED_GRACE + 1)   # it was turned off
+        S.write_json(server.status_path, {'running': True, 'time': now})
+        assert not server.should_close(now)
+        live.kill(); live.wait()
+        assert server.should_close()                     # Live is gone
+        assert json.loads(get(url + '/api/state')[1])['with_live']
+    finally:
+        server.shutdown()
+
+
+def test_watch_tells_pages_then_stops():
+    server, url = start()
+    P.CLOSE_NOTICE, notice = 0.3, P.CLOSE_NOTICE
+    try:
+        server.should_close = lambda: True
+        t = threading.Thread(target=server.watch, kwargs={'interval': 0.01})
+        t.start()
+        time.sleep(0.1)
+        assert json.loads(get(url + '/api/state')[1])['closing'] is True
+        t.join(5)
+        assert not t.is_alive()                          # shut down after the notice
+    finally:
+        P.CLOSE_NOTICE = notice
+
+
+def test_not_tied_to_live_exits_when_no_page_asks():
+    server, url = start()
+    try:
+        now = time.time()
+        assert not server.should_close(now)
+        assert server.should_close(now + P.IDLE_EXIT_SECONDS + 1)
+        server.stay = True
+        assert not server.should_close(now + P.IDLE_EXIT_SECONDS + 1)
+    finally:
+        server.shutdown()
+
+
 def test_saving_settings():
     server, url = start()
     try:
@@ -84,7 +144,7 @@ def test_saving_settings():
         code, state = post(url + '/api/settings', cfg)
         assert code == 200 and state['settings']['bars'] == 8
         with open(server.settings_path) as f:
-            assert json.load(f) == {'bars': 8, 'pads': {'16': 'loop', '14': 'redo'}}
+            assert json.load(f) == {'bars': 8, 'pads': {'A16': 'loop', 'A14': 'redo'}}
 
         code, body = post(url + '/api/settings', dict(cfg, bars='lots'))
         assert code == 400 and body['problems'] == ['bars must be a number']
