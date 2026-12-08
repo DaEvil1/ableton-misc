@@ -147,7 +147,7 @@ class LiveProbe(ControlSurface):
                 if s.has_clip:
                     slots.append(dict(_clip(s.clip), slot=i))
             tracks.append({'name': t.name, 'arm': _attr(t, 'arm'), 'playing_slot': t.playing_slot_index,
-                           'clips': slots})
+                           'fired_slot': _attr(t, 'fired_slot_index'), 'clips': slots})
         return {'tempo': song.tempo, 'is_playing': song.is_playing, 'song_time': song.current_song_time,
                 'selected_track': _name(song.view.selected_track), 'tracks': tracks,
                 'clip_trigger_quantization': str(song.clip_trigger_quantization)}
@@ -195,7 +195,7 @@ class LiveProbe(ControlSurface):
 
     def _cmd_stop(self):
         song = self.song()
-        song.stop_all_clips()
+        _stop_clips_now(song)
         song.stop_playing()
         return True
 
@@ -207,7 +207,7 @@ class LiveProbe(ControlSurface):
         # a clean test set: transport stopped, no clips, and only the tracks
         # named in keep (all tracks if keep is None)
         song = self.song()
-        song.stop_all_clips()
+        _stop_clips_now(song)
         song.stop_playing()
         for t in list(song.tracks)[::-1]:
             if keep is not None and t.name not in keep and len(song.tracks) > 1:
@@ -217,6 +217,16 @@ class LiveProbe(ControlSurface):
                 if s.has_clip:
                     s.delete_clip()
         return [t.name for t in song.tracks]
+
+
+def _stop_clips_now(song):
+    # unquantized: a quantized stop waits for the next launch line, and with
+    # the transport stopped right after, it stays pending and its stop
+    # buttons blink
+    try:
+        song.stop_all_clips(False)
+    except Exception:
+        song.stop_all_clips()
 
 
 def _name(obj):
