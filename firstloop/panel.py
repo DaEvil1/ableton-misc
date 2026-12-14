@@ -11,9 +11,8 @@ Shortcuts with the FirstLoop icon (firstloop.ico, drawn by make_icon.py):
 puts FirstLoop on the Desktop and in the Start menu. Windows doesn't let
 programs pin to the taskbar: right-click either one > Pin to taskbar.
 
-Or have Windows start it at login, so http://localhost:8218 always works
-(about 14 MB of memory, next to no CPU):
-                 python firstloop\\panel.py --autostart on     (off removes it)
+FirstLoop also opens it when Live starts (setting "Open the panel when
+Live starts"), and then it closes when Live closes.
 
 It runs next to Live, not inside it: FirstLoop writes a small status file
 that this panel reads, and the panel writes settings.json, which FirstLoop
@@ -37,10 +36,12 @@ import settings as S  # noqa: E402
 PORT = 8218
 STALE_SECONDS = 10.0       # FirstLoop rewrites the status every 3 s while Live runs
 IDLE_EXIT_SECONDS = 60.0   # the page asks several times a second; quiet this long = tab closed
+STOPPED_GRACE = 10.0       # Live running but FirstLoop stopped this long: it was turned off
+CLOSE_NOTICE = 3.0         # keep answering this long after deciding to close, so pages see it
 PAGE = os.path.join(HERE, 'panel.html')
 ICON = os.path.join(HERE, 'firstloop.ico')
 PROGRAMS = os.path.join(os.environ.get('APPDATA', ''), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
-STARTUP_LINK = os.path.join(PROGRAMS, 'Startup', 'FirstLoop panel.lnk')
+OLD_STARTUP_LINK = os.path.join(PROGRAMS, 'Startup', 'FirstLoop panel.lnk')   # before Live started it
 START_MENU_LINK = os.path.join(PROGRAMS, 'FirstLoop.lnk')
 WINDOW_SIZE = (1140, 820)
 # browsers that can show a page as an app window, without tabs and address bar
@@ -71,6 +72,28 @@ def live_state(status, now=None):
     return 'running' if age < STALE_SECONDS else 'unknown'
 
 
+def pid_alive(pid):
+    """Is the process still running? (Never os.kill(pid, 0) on Windows: that
+    would end the process.)"""
+    if sys.platform == 'win32':
+        import ctypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        handle = kernel32.OpenProcess(0x00100000, False, int(pid))     # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5     # access denied: it exists
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0x102   # WAIT_TIMEOUT: running
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'FirstLoopPanel'
     protocol_version = 'HTTP/1.1'      # keep-alive: the page polls over one connection
@@ -95,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
             with open(PAGE, 'rb') as f:
                 self._send(200, f.read(), 'text/html')
         elif path == '/api/state':
+            self.server.last_page = time.time()
             self._send(200, self.server.state())
         elif path == '/favicon.ico':
             with open(ICON, 'rb') as f:
@@ -104,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.last_request = time.time()
-        if self.path != '/api/settings':
+        if self.path not in ('/api/settings', '/api/attach'):
             return self._send(404, {'error': 'not found'})
         # only this page may change settings, not some other site in the browser
         origin = self.headers.get('Origin')
@@ -117,6 +141,13 @@ class Handler(BaseHTTPRequestHandler):
             raw = json.loads(self.rfile.read(length).decode('utf-8'))
         except (ValueError, UnicodeDecodeError):
             return self._send(400, {'problems': ['the request was not valid JSON']})
+        if self.path == '/api/attach':
+            # a panel started by Live found this one running: close with Live from now on
+            try:
+                self.server.live_pid = int(raw['live_pid'])
+            except (KeyError, TypeError, ValueError):
+                return self._send(400, {'problems': ['expected live_pid']})
+            return self._send(200, {'page_open': self.server.page_open()})
         cfg, problems = S.check(raw)
         if problems:
             return self._send(400, {'problems': problems})
@@ -135,6 +166,33 @@ class PanelServer(ThreadingHTTPServer):
         self.settings_path = settings_path or S.SETTINGS_PATH
         self.status_path = status_path or S.STATUS_PATH
         self.last_request = time.time()
+        self.last_page = 0.0
+        self.stay = False           # keep running with no page open (when not tied to Live)
+        self.live_pid = None        # Live's process: close when it ends
+        self.closing = False
+        self._stopped_since = None
+
+    def page_open(self):
+        return time.time() - self.last_page < 2.0
+
+    def should_close(self, now=None):
+        now = now or time.time()
+        if self.live_pid:
+            if not pid_alive(self.live_pid):
+                return True
+            if live_state(read_status(self.status_path), now) == 'stopped':
+                self._stopped_since = self._stopped_since or now
+                return now - self._stopped_since > STOPPED_GRACE
+            self._stopped_since = None
+            return False
+        return not self.stay and now - self.last_request > IDLE_EXIT_SECONDS
+
+    def watch(self, interval=1.0):
+        while not self.should_close():
+            time.sleep(interval)
+        self.closing = True         # pages close their window when they see this
+        time.sleep(CLOSE_NOTICE)
+        self.shutdown()
 
     def origins(self):
         port = self.server_address[1]
@@ -151,6 +209,8 @@ class PanelServer(ThreadingHTTPServer):
             'defaults': S.DEFAULTS,
             'restart_keys': list(S.RESTART_KEYS),
             'settings_file': self.settings_path,
+            'with_live': bool(self.live_pid),
+            'closing': self.closing,
         }
 
 
@@ -186,18 +246,25 @@ def port_args(port):
     return ' --port %d' % port if port != PORT else ''
 
 
-def set_autostart(on, port=PORT):
-    """Add or remove a shortcut in the Windows Startup folder that runs the
-    panel at login without a window and without opening the browser."""
-    if not on:
-        if os.path.exists(STARTUP_LINK):
-            os.remove(STARTUP_LINK)
-            return 'Removed %s. A panel already running keeps running until you log out.' % STARTUP_LINK
-        return 'There was no autostart shortcut.'
-    make_shortcut(STARTUP_LINK, '--stay --no-browser' + port_args(port),
-                  'FirstLoop panel on http://localhost:%d' % port, minimized=True)
-    os.startfile(STARTUP_LINK)          # and start it now
-    return 'Added %s: the panel now runs from login on http://localhost:%d' % (STARTUP_LINK, port)
+def remove_old_autostart():
+    """Earlier versions started the panel at login; Live starts it now."""
+    if os.path.exists(OLD_STARTUP_LINK):
+        os.remove(OLD_STARTUP_LINK)
+        return True
+    return False
+
+
+def attach(url, live_pid):
+    """Tell a panel that is already running to close with Live. Returns
+    whether that panel has a page open (so no second window is needed)."""
+    import urllib.request
+    req = urllib.request.Request(url + 'api/attach', json.dumps({'live_pid': live_pid}).encode(),
+                                 {'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return bool(json.loads(r.read()).get('page_open'))
+    except (OSError, ValueError):
+        return False
 
 
 def set_shortcuts(on, port=PORT):
@@ -247,32 +314,29 @@ def main():
     ap.add_argument('--tab', action='store_true',
                     help='open the page in a normal browser tab instead of a window of its own')
     ap.add_argument('--stay', action='store_true', help="keep running after the tab is closed")
-    ap.add_argument('--autostart', choices=('on', 'off'),
-                    help='start the panel at Windows login (in the background), or stop doing so')
+    ap.add_argument('--live-pid', type=int,
+                    help="Live's process id: close the panel when Live closes (FirstLoop passes it)")
     ap.add_argument('--shortcuts', choices=('on', 'off'),
                     help='add or remove the FirstLoop shortcuts on the Desktop and in the Start menu')
     args = ap.parse_args()
-    if args.autostart:
-        print(set_autostart(args.autostart == 'on', args.port))
-        return
     if args.shortcuts:
+        if args.shortcuts == 'on' and remove_old_autostart():
+            print('Removed the old start-at-login shortcut: Live starts the panel now.')
         print(set_shortcuts(args.shortcuts == 'on', args.port))
         return
     url = 'http://localhost:%d/' % args.port
     try:
         server = PanelServer(args.port, args.settings, args.status)
     except OSError:             # already running: just show it
-        if not args.no_browser:
+        page_open = attach(url, args.live_pid) if args.live_pid else False
+        if not args.no_browser and not page_open:
             open_page(url, args.tab)
         return
+    server.stay = args.stay
+    server.live_pid = args.live_pid
     if not args.no_browser:
         threading.Timer(0.3, open_page, (url, args.tab)).start()
-    if not args.stay:
-        def watchdog():
-            while time.time() - server.last_request < IDLE_EXIT_SECONDS:
-                time.sleep(5)
-            server.shutdown()
-        threading.Thread(target=watchdog, daemon=True).start()
+    threading.Thread(target=server.watch, daemon=True).start()
     print('FirstLoop panel on %s (Ctrl+C to stop)' % url)
     try:
         server.serve_forever()

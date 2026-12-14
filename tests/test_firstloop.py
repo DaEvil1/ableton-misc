@@ -16,6 +16,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'mock'))
 sys.path.insert(1, os.path.dirname(HERE))
 import _Framework.ButtonElement as BE  # noqa: E402
+import _Framework.EncoderElement as EE  # noqa: E402
+import Live  # noqa: E402
 import firstloop  # noqa: E402,F401  the package Live loads
 import firstloop.FirstLoop as FL  # noqa: E402
 import firstloop.settings as S  # noqa: E402
@@ -23,8 +25,23 @@ import firstloop.settings as S  # noqa: E402
 
 # ------------------------------------------------------------ simulated Live --
 class Note:
-    def __init__(self, t, d):
-        self.start_time, self.duration = t, d
+    ids = [0]
+
+    def __init__(self, t, d, pitch=60, velocity=100):
+        self.start_time, self.duration, self.pitch, self.velocity = t, d, pitch, velocity
+        Note.ids[0] += 1
+        self.note_id = Note.ids[0]
+
+    def __repr__(self):
+        return 'Note(%g, %g, %d, %d)' % (self.start_time, self.duration, self.pitch, self.velocity)
+
+
+class Param:
+    def __init__(self, value, lo=0.0, hi=1.0, name='Volume'):
+        self.value, self.min, self.max, self.name = value, lo, hi, name
+
+    def str_for_value(self, v):
+        return '%.2f' % v
 
 
 class Clip:
@@ -32,10 +49,28 @@ class Clip:
 
     def __init__(self):
         self.is_recording = True
+        self.pitch_coarse = 0
         self.notes = [Note(0, .5)]
         self.loop_start = self.loop_end = self.start_marker = self.end_marker = 0
         self.looping = False
         self.playing = True
+        self.song, self.t0 = None, 0.0     # set by Slot.fire, for the playing position
+        self.launched = None                # (song beat, clip beat) it last played from
+
+    @property
+    def is_playing(self):
+        return self.playing and not self.is_recording
+
+    @property
+    def playing_position(self):
+        now = self.song.current_song_time if self.song else 0.0
+        if self.is_recording:
+            return now - self.t0
+        length = self.loop_end - self.loop_start
+        if self.launched is None or length <= 0:
+            return self.loop_start
+        at, pos = self.launched
+        return self.loop_start + (pos - self.loop_start + now - at) % length
 
     def get_notes_extended(self, *a):
         return list(self.notes)
@@ -43,27 +78,124 @@ class Clip:
     def apply_note_modifications(self, notes):
         self.notes = notes
 
+    def remove_notes_by_id(self, ids):
+        self.notes = [n for n in self.notes if n.note_id not in ids]
+
     def fire(self):
         self.playing = True
+        if self.song:
+            self.launched = (self.song.current_song_time, self.start_marker)
+
+    def move_playing_pos(self, beats):
+        at, pos = self.launched
+        self.launched = (at, pos + beats)
+
+
+class AudioClip(Clip):
+    """Audio recorded at `tempo`, as Live 12.4 has it (seen with LiveProbe):
+    a warp marker at the start, and a shadow marker 1/32 beat after the last
+    real marker that plays on at the recording tempo and can't be moved.
+    Markers past the end of the audio are refused, and the audio ends a
+    little before the clip's loop_end says. end_marker: also a real marker
+    at the end of the audio; refuse: no marker can be added."""
+    is_midi_clip = False
+    sample_rate = 44100
+
+    def __init__(self, tempo, end_marker=False, refuse=False):
+        Clip.__init__(self)
+        self.warping, self.tempo, self.end, self.refuse = True, tempo, end_marker, refuse
+        self.real = None                    # [beat, seconds into the audio]
+
+    def markers(self):
+        if self.real is None:               # made when the recording ends
+            self.secs = self.loop_end * 60.0 / self.tempo - 0.002
+            self.sample_length = int(self.secs * self.sample_rate)
+            self.real = [[0.0, 0.0]] + ([[self.secs * self.tempo / 60.0, self.secs]] if self.end else [])
+        b, s = self.real[-1]
+        return self.real + [[b + 0.03125, s + 0.03125 * 60.0 / self.tempo]]
+
+    @property
+    def warp_markers(self):
+        return [Live.Clip.WarpMarker(b, s) for b, s in self.markers()]
+
+    def move_warp_marker(self, beat, distance):
+        m = self.markers()
+        i = [b for b, _ in m].index(beat)
+        if i == len(m) - 1:
+            raise RuntimeError("The shadow marker can't be moved.")
+        self.real[i][0] = beat + distance
+        self.real.sort()
+
+    def add_warp_marker(self, marker):
+        self.markers()
+        if self.refuse or marker.sample_time > self.sample_length / float(self.sample_rate):
+            raise RuntimeError('Warp marker sample time is out of range.')
+        self.real.append([marker.beat_time, marker.sample_time])
+        self.real.sort()
+
+    def seconds_at(self, beat):
+        m = self.markers()
+        for (b1, s1), (b2, s2) in zip(m, m[1:]):
+            if beat <= b2 or [b2, s2] == m[-1]:
+                return s1 + (beat - b1) * (s2 - s1) / (b2 - b1)
+
+
+QUANT_BARS = {'q_bar': 1, 'q_2_bars': 2, 'q_4_bars': 4, 'q_8_bars': 8}
 
 
 class Slot:
     def __init__(self, song):
-        self.song, self.clip = song, None
+        self.song, self._clip = song, None
+        self.pending = None                 # song beat of a quantized launch Live waits for
+        self.quantized = []                 # (quantization, line) of each quantized fire
+
+    @property
+    def clip(self):
+        # a quantized launch happens on its line, once the song gets there
+        if self.pending is not None and self.song.current_song_time >= self.pending:
+            at, self.pending = self.pending, None
+            self._act(at)
+        return self._clip
+
+    @clip.setter
+    def clip(self, clip):
+        self._clip = clip
 
     @property
     def has_clip(self):
         return self.clip is not None
 
+    @property
+    def is_triggered(self):
+        self.clip
+        return self.pending is not None
+
     def fire(self):
-        if self.clip is None:
+        q = self.song.clip_trigger_quantization
+        if q in QUANT_BARS:
+            size = QUANT_BARS[q] * 4.0
+            self.pending = (int(self.song.current_song_time / size + 1e-9) + 1) * size
+            self.quantized.append((q, self.pending))
+            return
+        # unquantized: replaces a pending launch, and like Live acts
+        # song.lag beats after the fire
+        self.clip
+        self.pending = None
+        self._act(self.song.current_song_time + self.song.lag)
+
+    def _act(self, now):
+        if self._clip is None:
             self.clip = Clip()
-            self.t0 = self.song.current_song_time
+            self.t0 = self.clip.t0 = now
             self.song.is_playing = True
         elif self.clip.is_recording:
-            self.clip.loop_end = self.clip.end_marker = self.song.current_song_time - self.t0
+            # the recording ends and the clip loops on from its start, in
+            # step with where it was recorded
+            self.clip.loop_end = self.clip.end_marker = now - self.t0
+            self.clip.launched = (now, 0.0)
         else:
             self.clip.playing = True
+        self.clip.song = self.song
 
     def stop(self):
         if self.clip:
@@ -77,9 +209,13 @@ class Track:
     can_be_armed = True
 
     def __init__(self, name, song):
-        self.name, self.arm = name, False
+        self.name, self.arm, self.mute = name, False, False
         self.clip_slots = [Slot(song) for _ in range(4)]
         self.arrangement_clips = ['arr1', 'arr2']
+        self.mixer_device = type('Mixer', (), {})()
+        self.mixer_device.volume = Param(0.85)
+        self.mixer_device.sends = [Param(0.0, name='A'), Param(0.0, name='B')]
+        self.devices = []
 
     @property
     def playing_slot_index(self):
@@ -90,6 +226,11 @@ class Track:
 
     def delete_clip(self, clip):
         self.arrangement_clips.remove(clip)
+
+    def stop_all_clips(self):
+        self.stopped = True
+        for s in self.clip_slots:
+            s.pending = None                # a newer launch on the track replaces a pending one
 
 
 class Scene:
@@ -107,10 +248,24 @@ class Song:
         self.clip_trigger_quantization = 'q_bar'
         self.midi_recording_quantization = 'rec_q_sixtenth'
         self.tempo, self.current_song_time, self.is_playing = tempo, 100.0, True
+        self.lag = 0.0                      # beats Live takes to act on a fire
         self.tracks = [Track(n, self) for n in ('Drums - Organic', 'Mic - Clean', 'S61 - Keys')]
         self.scenes = [Scene(str(i)) for i in range(4)]
         self.view = type('View', (), {})()
         self.view.selected_track, self.view.selected_scene = self.tracks[0], self.scenes[0]
+        self.master_track = Track('Master', self)
+        self.return_tracks = [Track('Reverb', self), Track('Delay', self)]
+        self.metronome, self.can_undo, self.undone, self.stopped = False, True, 0, 0
+
+    @property
+    def visible_tracks(self):
+        return self.tracks
+
+    def undo(self):
+        self.undone += 1
+
+    def stop_all_clips(self):
+        self.stopped += 1
 
     def duplicate_track(self, i):
         src = self.tracks[i]
@@ -136,20 +291,42 @@ class Instance:
 
 def setup(tempo=125.0, settings=None):
     BE.REG.clear()
+    EE.KNOBS.clear()
     tmp = tempfile.mkdtemp()                # never touch the real settings/status
     S.SETTINGS_PATH = os.path.join(tmp, 'settings.json')
     S.STATUS_PATH = os.path.join(tmp, 'status', 'status.json')
     if settings is not None:
         write_settings(settings)
+    LAUNCHES.clear()
+    FL._launch_panel = LAUNCHES.append      # never start a real panel from the tests
     song = Song(tempo)
     fl = FL.create_instance(Instance(song))
+    fl._pedal = FakePedal()                 # never read the real pedal from the tests
     return song, fl
 
 
-def press(fl, song, pad, track=None):
+def tick(fl, n=1):
+    # Live's fine timer: reads the pedal, starts and ends takes
+    for _ in range(n):
+        fl._pedal_timer.tick()
+
+
+LAUNCHES = []
+
+
+def press(fl, song, pad, track=None, bank='A'):
     if track is not None:
         song.view.selected_track = track
-    BE.REG[35 + pad].l(100)
+    BE.REG[FL._note(bank, pad)].l(100)
+    return fl.msgs[-1]
+
+
+KNOB_CC = dict(('%s%d' % ('ABC'[i // 6], i % 6 + 1), cc) for i, cc in enumerate(S.DEFAULTS['knob_ccs']))
+
+
+def turn(fl, knob, *values):
+    for v in values:
+        EE.KNOBS[KNOB_CC[knob]].l(v)
     return fl.msgs[-1]
 
 
@@ -171,11 +348,17 @@ def play(song, secs):
 
 
 def settle(fl, song):
+    # play on to where a closing take ends, then let Live finish recording
+    take = fl._take
+    if take is not None and 'end_at' in take and 'closed_at' not in take:
+        song.current_song_time = max(song.current_song_time, take['end_at'])
+        tick(fl)
     for t in song.tracks:
         for s in t.clip_slots:
             if s.clip:
                 s.clip.is_recording = False
     fl.run_scheduled()
+    tick(fl, 40)
 
 
 # --------------------------------------------------------------------- tests --
@@ -196,6 +379,141 @@ def test_first_loop_sets_tempo_and_fits_notes():
     assert fl._take is None
 
 
+def record_audio(tempo, **kw):
+    song, fl = setup(tempo=tempo)
+    mic = song.tracks[1]
+    press(fl, song, 16, mic)
+    slot = mic.clip_slots[0]
+    slot.clip = AudioClip(tempo, **kw)
+    play(song, 8.0)                         # 4 bars at 120
+    press(fl, song, 16)
+    settle(fl, song)
+    return song, fl, slot.clip
+
+
+def test_first_audio_loop_keeps_its_speed():
+    # recorded slower and faster than it ends up, with and without a real
+    # marker at the end of the audio
+    for tempo in (150.0, 100.0, 117.5, 999.0):
+        for kw in ({}, {'end_marker': True}):
+            song, fl, clip = record_audio(tempo, **kw)
+            assert abs(song.tempo - 120.0) < 1e-6, (tempo, kw)
+            assert clip.warping and clip.looping and clip.loop_end == 16.0
+            assert not any('not fitted' in m for m in fl.msgs), (tempo, kw, fl.msgs[-1])
+            # the audio plays at its own speed, 0.5 s a beat at 120 BPM, to
+            # within a few ms at the loop's end
+            for beat, within in ((1.0, 1e-6), (8.0, 1e-6), (15.9, 1e-6), (16.0, 0.01)):
+                assert abs(clip.seconds_at(beat) - beat * 0.5) < within, (tempo, kw, beat, clip.markers())
+
+
+def test_audio_loop_still_loops_when_no_marker_can_be_added():
+    song, fl, clip = record_audio(100.0, refuse=True)
+    assert clip.warping and clip.looping and clip.loop_end == 16.0
+    assert any('not fitted to the new tempo' in m for m in fl.msgs)
+    assert fl._take is None and song.clip_trigger_quantization == 'q_bar'
+
+
+def test_a_close_before_live_starts_recording_cancels():
+    # Live waits for the 4-bar line; stopping the empty slot wouldn't cancel
+    # that, a stop of the track does
+    song, fl = setup()
+    drums, _, keys = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    slot = keys.clip_slots[0]
+    slot.fire = lambda: setattr(slot, 'pending', 1e9)   # a line it never reaches
+    press(fl, song, 14, keys); play(song, 4)
+    assert press(fl, song, 16).startswith('FirstLoop: cancelled - Live had not started recording yet')
+    assert getattr(keys, 'stopped', False) and fl._take is None and slot.clip is None
+
+
+def test_cancelling_a_pending_loop_keeps_the_loop_playing_on_its_track():
+    # layers on the same track: relaunching the playing loop replaces the
+    # pending recording, a stop would stop the loop too
+    song, fl = setup(settings={'new_track_for_layers': False})
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    playing = drums.clip_slots[0]
+    fired = []
+    playing.clip.fire = lambda: fired.append(1)
+    playing.fire = lambda: fired.append(1)
+    slot = drums.clip_slots[1]
+    slot.fire = lambda: setattr(slot, 'pending', 1e9)   # a line it never reaches
+    press(fl, song, 14, drums); play(song, 4)
+    assert press(fl, song, 16).startswith('FirstLoop: cancelled - Live had not started recording yet')
+    assert fired and not getattr(drums, 'stopped', False)
+
+
+def test_a_clip_shorter_than_the_presses_keeps_the_press_tempo():
+    song, fl = setup()
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 8)
+    drums.clip_slots[0].t0 = song.current_song_time - 1.0    # Live recorded just 1 beat
+    press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6 and 'BPM' in fl.msgs[-1] and '999' not in fl.msgs[-1]
+
+
+def test_a_layer_waits_for_a_recording_that_wont_end():
+    song, fl = setup()
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16)
+    fl.run_scheduled()                      # Live never ends the recording
+    assert 'did not finish recording' in fl.msgs[-1]
+    assert press(fl, song, 16) == 'FirstLoop: "Drums - Organic" was still recording - stopped it; press again for a new layer'
+    assert len(song.tracks) == 3 and fl._take is None
+
+
+def test_deleting_the_recording_clip_then_pressing_loop_records_again():
+    song, fl = setup()
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 3)
+    drums.clip_slots[0].delete_clip()       # deleted in Live instead of redo
+    msg = press(fl, song, 16)               # before the panel's poll noticed
+    assert msg.startswith('FirstLoop: recording the first loop on "Drums')
+    assert drums.clip_slots[0].clip.is_recording and song.tempo == 125.0
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6 and drums.clip_slots[0].clip.looping
+
+
+def test_a_count_in_is_not_a_deleted_clip():
+    song, fl = setup()
+    drums = song.tracks[0]
+    slot = drums.clip_slots[0]
+    slot.fire = lambda: setattr(slot, 'pending', 1e9)    # Live counts in first
+    press(fl, song, 16, drums)
+    assert status(fl)['state'] == 'recording_first'
+    play(song, 0.5)
+    assert press(fl, song, 16) == 'FirstLoop: cancelled'      # a quick second press still cancels
+
+
+def test_a_deleted_recording_is_noticed_and_redo_records_it_again():
+    song, fl = setup()
+    drums, _, keys = song.tracks
+    press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    first = drums.clip_slots[0].clip
+    press(fl, song, 14, keys); play(song, 2)
+    status(fl)                              # the poll sees the clip ...
+    keys.clip_slots[0].delete_clip()
+    assert status(fl)['state'] == 'idle'    # ... and that it's gone
+    assert fl.msgs[-1] == 'FirstLoop: the loop being recorded was deleted - press loop to record again'
+    assert song.clip_trigger_quantization == 'q_bar'
+    press(fl, song, 14, keys)               # the poll already forgot it: a fresh press
+    keys.clip_slots[0].delete_clip()
+    msg = press(fl, song, 15)               # redo, before the poll noticed
+    assert msg.startswith('FirstLoop: recording on "S61')
+    assert keys.clip_slots[0].clip.is_recording and drums.clip_slots[0].clip is first
+
+
+def test_a_take_whose_track_was_deleted_is_forgotten():
+    song, fl = setup()
+    drums, mic, keys = song.tracks
+    press(fl, song, 16, keys); play(song, 3)
+    song.tracks.remove(keys)                # Live selects another track
+    song.view.selected_track = mic
+    msg = press(fl, song, 16)
+    assert msg.startswith('FirstLoop: recording the first loop on "Mic')
+    assert mic.clip_slots[0].clip.is_recording
+
+
 def test_bar_count_adapts_to_bpm_range():
     _, fl = setup()
     assert fl._fit(4.0) == (2, 120.0)
@@ -203,31 +521,540 @@ def test_bar_count_adapts_to_bpm_range():
     assert fl._fit(20.0) == (8, 96.0)
 
 
-def test_later_loops_keep_tempo_and_quantization():
-    song, fl = setup()
-    drums, mic, keys = song.tracks
+def looping_first(tempo=125.0):
+    """A 4-bar first loop at 120 BPM on the drums, looping (16 beats)."""
+    song, fl = setup(tempo=tempo)
+    drums = song.tracks[0]
     press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
+    clip = drums.clip_slots[0].clip
+    assert abs(song.tempo - 120.0) < 1e-6 and clip.loop_end == 16.0 and clip.is_playing
+    # Live restarts it on the new bar 1 (the mock's recording hadn't ended
+    # when FirstLoop fired it there), so its tops are on bar lines
+    assert song.current_song_time % 4 == 0
+    clip.launched = (song.current_song_time, 0.0)
+    return song, fl, clip
+
+
+def top_in(clip, song):
+    """Song beat of the first loop's next top."""
+    return song.current_song_time + 16.0 - clip.playing_position % 16.0
+
+
+def in_step(clip, song, anchor, length):
+    # where the clip plays now is where it was recorded, a whole number of
+    # loops ago; the loop's start (its start marker) is the anchor
+    want = clip.loop_start + (clip.start_marker - clip.loop_start + song.current_song_time - anchor) % length
+    off = (clip.playing_position - want + length / 2) % length - length / 2
+    return abs(off) < 1e-6
+
+
+def test_loop_waits_for_the_top_and_ends_after_whole_loops():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.5)                         # 5 beats into the loop (bar 2)
+    top = top_in(first, song)
+    msg = press(fl, song, 16, keys)
+    assert msg.startswith('FirstLoop: "S61 - Keys" records from the top of the loop, in')
+    assert status(fl)['state'] == 'waiting' and keys.arm and not keys.clip_slots[0].has_clip
+    slot = keys.clip_slots[0]
+    # Live blinks the slot once it can be fired on a launch quantization
+    # line at the top: the 2-bar line at 128 is in the way until it passes
+    assert top == 136.0 and song.current_song_time == 123.0
+    assert not slot.is_triggered and slot.quantized == []
+    song.current_song_time = 128.5; tick(fl)
+    assert slot.is_triggered and slot.quantized == [('q_2_bars', top)]
+    assert song.clip_trigger_quantization == 'q_no_q'
+    assert fl._take['live_starts']          # not a MIDI track: Live starts it on the line
+    song.current_song_time = top - 0.1; tick(fl)
+    assert not slot.has_clip                # not yet
+    song.current_song_time = top; tick(fl)
+    assert slot.has_clip and slot.clip.is_recording and status(fl)['state'] == 'recording'
+    assert slot.clip.t0 == top and fl._take['start_beat'] == top
+    assert song.clip_trigger_quantization == 'q_no_q'
+    assert song.midi_recording_quantization == 'rec_q_sixtenth'   # later loops keep it
+    song.current_song_time = top + 20       # into the second time round
+    assert 'at the end of the loop' in press(fl, song, 16)
+    assert status(fl)['state'] == 'closing'
+    # Live ends it on the loop's end (168), blinking until then, once the
+    # 8-bar line at 160 is out of the way
+    assert len(slot.quantized) == 1 and not fl._take.get('live_stops')
+    song.current_song_time = 160.5; tick(fl)
+    assert slot.quantized[-1] == ('q_2_bars', top + 32) and fl._take['live_stops']
+    assert 'closing' in press(fl, song, 16)  # a press meanwhile changes nothing
+    song.current_song_time = top + 31.9; tick(fl)
+    assert slot.clip.is_recording
+    settle(fl, song)                        # plays on to the end of the second time round
+    clip = slot.clip
+    assert (clip.loop_start, clip.loop_end, clip.looping) == (0.0, 32.0, True)
+    assert clip.start_marker == 0.0         # a relaunch (a section) starts on the top
+    assert in_step(clip, song, top, 32.0)
+    assert not any('moved' in m for m in fl.logs)   # in step at once: no jump
+    play(song, 3.3)
+    assert in_step(clip, song, top, 32.0)
+    assert fl.msgs[-1] == 'FirstLoop: 2 x the loop on "S61 - Keys" - redo pad to record it again'
+    assert song.clip_trigger_quantization == 'q_bar' and fl._take is None and fl._last_mode == 'top'
+
+
+def test_closing_just_after_a_top_ends_on_it():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.5)
+    top = top_in(first, song)
     press(fl, song, 16, keys)
+    song.current_song_time = top; tick(fl)
+    song.current_song_time = top + 16.6     # 0.6 beats late: the loop ends on the top just passed
+    press(fl, song, 16)
+    settle(fl, song)
+    clip = keys.clip_slots[0].clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 16.0)
+    assert in_step(clip, song, top, 16.0)
+    assert fl.msgs[-1].startswith('FirstLoop: 1 x the loop on "S61 - Keys"')
+
+
+def test_a_press_just_after_the_top_starts_at_once():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    song.current_song_time = top_in(first, song) + 0.4      # a little late
+    press(fl, song, 16, keys)
+    assert keys.clip_slots[0].clip.is_recording and status(fl)['state'] == 'recording'
+
+
+def test_pressing_again_while_waiting_for_the_top_cancels():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.5)
+    press(fl, song, 16, keys)
+    assert press(fl, song, 16) == 'FirstLoop: cancelled - it had not started yet'
+    tick(fl, 5); song.current_song_time += 30; tick(fl)
+    assert fl._take is None and not keys.clip_slots[0].has_clip
     assert song.clip_trigger_quantization == 'q_bar'
-    play(song, 5.3); press(fl, song, 16); settle(fl, song)
+
+
+def test_loop_now_starts_at_the_press_and_ends_on_whole_bars():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.3)
+    start = song.current_song_time
+    msg = press(fl, song, 14, keys)
+    assert msg == 'FirstLoop: recording on "S61 - Keys" - press again to close it (ends on a bar)'
+    slot = keys.clip_slots[0]
+    assert slot.clip.is_recording
+    song.current_song_time = start + 9.5    # 2 bars and 1.5 beats: on to the end of bar 3
+    assert 'at the end of the bar' in press(fl, song, 16)   # either loop job closes it
+    settle(fl, song)
+    clip = slot.clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 12.0) and in_step(clip, song, start, 12.0)
+    assert fl.msgs[-1] == 'FirstLoop: 3 bars on "S61 - Keys" - redo pad to record it again'
+    assert fl._last_mode == 'now'
+
+
+def test_a_late_close_trims_to_the_bar_just_passed_and_stays_in_step():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.3)
+    start = song.current_song_time
+    press(fl, song, 14, keys)
+    song.current_song_time = start + 8.6    # 0.6 beats after bar 2 ended
+    press(fl, song, 14)
+    assert status(fl)['state'] == 'fitting'                 # ended at once
+    settle(fl, song)
+    clip = keys.clip_slots[0].clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 8.0)
+    assert in_step(clip, song, start, 8.0)  # not restarted from its beginning
+    play(song, 2)
+    assert in_step(clip, song, start, 8.0)
+
+
+def test_loop_now_stays_in_step_when_live_acts_late():
+    song, fl, first = looping_first()
+    song.lag = 0.25                         # Live starts and ends a recording a little after the fire
+    keys = song.tracks[2]
+    play(song, 1.3)
+    start = song.current_song_time
+    press(fl, song, 14, keys)
+    for _ in range(4):                      # FirstLoop reads where the audio really starts
+        play(song, 0.5); tick(fl)
+    song.current_song_time = start + 8.6    # a late close
+    press(fl, song, 14)
+    settle(fl, song)
+    clip = keys.clip_slots[0].clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 8.0)
+    assert in_step(clip, song, start + 0.25, 8.0)       # with the audio, not the press
+    play(song, 3.7)
+    assert in_step(clip, song, start + 0.25, 8.0)
+    assert fl._take is None and fl.msgs[-1].startswith('FirstLoop: 2 bars on')
+
+
+def test_loop_from_the_top_stays_in_step_when_live_acts_late():
+    song, fl, first = looping_first()
+    song.lag = 0.25
+    keys = song.tracks[2]
+    play(song, 1.5)
+    top = top_in(first, song)
+    press(fl, song, 16, keys)
+    song.current_song_time = top; tick(fl)
+    origin = keys.clip_slots[0].clip.t0
+    assert abs(origin - top - 0.25) < 0.05
+    for _ in range(4):
+        play(song, 0.5); tick(fl)
+    song.current_song_time = top + 20
+    press(fl, song, 16)
+    settle(fl, song)
+    clip = keys.clip_slots[0].clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 32.0)
+    assert in_step(clip, song, origin, 32.0)
+    assert fl.msgs[-1].startswith('FirstLoop: 2 x the loop on')
+
+
+def test_redo_records_again_the_same_way():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.5)
+    press(fl, song, 16, keys)
+    song.current_song_time = top_in(first, song); tick(fl)
+    song.current_song_time += 16; press(fl, song, 16); settle(fl, song)
+    play(song, 1.5)
+    assert press(fl, song, 15).startswith('FirstLoop: "S61 - Keys" records from the top')
+
+
+def test_loop_from_the_top_without_a_playing_first_loop_starts_at_once():
+    song, fl, first = looping_first()
+    first.playing = False                   # stopped in Live
+    keys = song.tracks[2]
+    play(song, 1.5)
+    msg = press(fl, song, 16, keys)
+    assert msg.endswith("(the first loop isn't playing, so from now)")
+    assert keys.clip_slots[0].clip.is_recording
+
+def test_arrangement_record_goes_on_after_bar_1_moves():
+    # moving the song position stops Live's Arrangement Record from keeping
+    # anything; FirstLoop switches it off and on after the jump, and sets
+    # the tempo after it so the arrangement has the new tempo
+    song, fl = setup()
+    song.record_mode = True
+    seen = []
+
+    class Watch(type(song)):
+        def __setattr__(self, name, value):
+            if name in ('record_mode', 'current_song_time', 'tempo') and hasattr(self, 'record_mode'):
+                seen.append(name if name != 'record_mode' else 'record_mode=%s' % value)
+            object.__setattr__(self, name, value)
+    song.__class__ = Watch
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 7.3)
+    seen.clear()
+    press(fl, song, 16)
+    assert seen[:4] == ['current_song_time', 'record_mode=False', 'record_mode=True', 'tempo'], seen
+    assert song.record_mode
+
+
+def test_arming_a_track_to_record_at_once_with_arrangement_record_on():
+    # Live doesn't record at once on a track armed in the same moment while
+    # Arrangement Record is on; it is off while arming and launching
+    song, fl = setup()
+    song.record_mode = True
+    seen = []
+
+    class Watch(type(song)):
+        def __setattr__(self, name, value):
+            if name == 'record_mode' and hasattr(self, 'record_mode'):
+                seen.append(value)
+            object.__setattr__(self, name, value)
+    song.__class__ = Watch
+    drums = song.tracks[0]
+    slot = drums.clip_slots[0]
+    fire = slot.fire
+    slot.fire = lambda: (seen.append('fire, armed %s' % drums.arm), fire())
+    press(fl, song, 16, drums)
+    assert seen == [False, 'fire, armed True', True] and song.record_mode
+    slot.fire = fire
+    seen.clear()
+    press(fl, song, 15)                     # redo: the track is armed already
+    assert seen == []
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    seen.clear()
+    keys = song.tracks[2]
+    press(fl, song, 16, keys)               # waits for the bar line: left alone
+    assert keys.arm and seen == []
+
+
+def tempo_lane(song, fl, bpm):
+    # Live 12.4: switching Arrangement Record off makes Live play the
+    # arrangement's tempo lane, which may have an old tempo; Live applies it
+    # a moment later, between two of FirstLoop's ticks
+    song.lane_due = False
+
+    class Lane(type(song)):
+        def __setattr__(self, name, value):
+            if name == 'record_mode' and value is False and getattr(self, 'record_mode', False):
+                object.__setattr__(self, 'lane_due', True)
+            object.__setattr__(self, name, value)
+    song.__class__ = Lane
+    timer = fl._pedal_timer
+    callback = timer.callback
+
+    def live_then_firstloop():
+        if song.lane_due:
+            song.lane_due = False
+            song.tempo = bpm
+        callback()
+    timer.callback = live_then_firstloop
+
+
+def test_loop_now_on_an_unarmed_track_keeps_the_tempo_with_arrangement_record_on():
+    # the left pedal on a track that isn't armed: Arrangement Record goes off
+    # and on to record at once, and the tempo lane's old tempo must not stick
+    song, fl, first = looping_first()       # the set was at 125 before the first loop
+    song.record_mode = True
+    tempo_lane(song, fl, 125.0)
+    keys = song.tracks[2]
+    assert not keys.arm
+    press(fl, song, 14, keys)
+    assert keys.clip_slots[0].clip.is_recording
+    tick(fl)                                # Live plays the lane's 125, FirstLoop puts 120 back
     assert abs(song.tempo - 120.0) < 1e-6
-    assert keys.clip_slots[0].has_clip
+    tick(fl, 5)
+    assert abs(song.tempo - 120.0) < 1e-6 and song.record_mode
+
+
+KICK, HAT, SNARE = 36, 42, 38
+
+
+def notes_of(clip):
+    return sorted((round(n.start_time, 6), n.pitch, n.velocity) for n in clip.notes)
+
+
+def loop_notes(clip):
+    # the notes by where they are in the loop, counted from its start (the start marker)
+    length = clip.loop_end - clip.loop_start
+    return sorted((round((n.start_time - clip.start_marker) % length, 6) % length, n.pitch, n.velocity)
+                  for n in clip.notes)
+
+
+def test_two_drums_at_both_ends_become_one_hit_each_on_the_start():
+    # kick and hat together at the start (a little late) and at the end: the
+    # kick a little early (inside the loop), the hat a little late (past it)
+    clip = Clip()
+    clip.notes = [Note(0.02, .1, KICK, 90), Note(0.03, .1, HAT, 80), Note(8.0, .1, SNARE),
+                  Note(15.95, .1, KICK, 110), Note(16.08, .1, HAT, 70)]
+    assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 4
+    assert notes_of(clip) == [(0.0, KICK, 110), (0.03, HAT, 80), (8.0, SNARE, 100)]
+
+
+def test_seam_hits_before_the_start_or_after_the_end_still_play():
+    clip = Clip()
+    clip.notes = [Note(0.5, .1, KICK), Note(16.6, .1, HAT)]     # loop 0.6-16.6
+    assert FL._join_seam(clip, 0.6, 16.0, 0.16) == 2
+    assert notes_of(clip) == [(0.6, KICK, 100), (0.6, HAT, 100)]
+
+
+def test_seam_leaves_notes_away_from_the_ends_alone():
+    clip = Clip()
+    clip.notes = [Note(0.0, .1, KICK), Note(0.25, .1, KICK), Note(15.75, .1, HAT), Note(12.0, .1, SNARE)]
+    assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 0
+    assert notes_of(clip) == [(0.0, KICK, 100), (0.25, KICK, 100), (12.0, SNARE, 100), (15.75, HAT, 100)]
+
+
+def midi(track):
+    track.has_midi_input = True
+    return track
+
+
+def test_loop_now_on_midi_records_a_moment_past_the_end_and_joins_the_ends():
+    song, fl, first = looping_first()
+    keys = midi(song.tracks[2])
+    play(song, 1.5)
+    press(fl, song, 14, keys)               # the left pedal: records from here
+    slot = keys.clip_slots[0]
+    start = song.current_song_time
+    song.current_song_time = start + 14
+    msg = press(fl, song, 16)
+    assert 'at the end of the bar' in msg
+    take = fl._take
+    tail = 0.08 * 120 / 60                  # 80 ms at 120 BPM
+    assert take['end_at'] == start + 16 and abs(take['stop_at'] - start - 16 - tail) < 1e-9
+    # blinks on a line Live never reaches: FirstLoop ends it first
+    assert slot.is_triggered and slot.quantized[-1][1] > take['stop_at'] + 0.5
+    # what was played: the kick a little early at the end, the hat a little
+    # late (past the end); neither got in at the start (Live starts late)
+    slot.clip.notes = [Note(8.0, .1, SNARE), Note(15.95, .1, KICK, 110), Note(16.06, .1, HAT)]
+    song.current_song_time = start + 16.01; tick(fl)
+    assert slot.clip.is_recording           # on past the end ...
+    song.current_song_time = start + 16 + tail; tick(fl)
+    assert not slot.is_triggered            # ... and ended by FirstLoop, not on Live's line
+    assert abs(slot.clip.loop_end - 16 - tail) < 1e-9
+    settle(fl, song)
+    clip = slot.clip
+    assert (clip.loop_start, clip.loop_end) == (0.0, 16.0)
+    assert loop_notes(clip) == [(0.0, KICK, 110), (0.06, HAT, 100), (8.0, SNARE, 100)]
+    # it ended a moment past the end, where Live plays the clip's beat 0
+    # from: the notes went round so it plays in step from there, no jump
+    assert abs(clip.start_marker - (16.0 - tail)) < 1e-9
+    assert in_step(clip, song, start, 16.0) and not any('moved' in m for m in fl.logs)
+
+
+def test_loop_from_the_top_on_midi_catches_a_hit_just_before_the_top():
+    song, fl, first = looping_first()
+    keys = midi(song.tracks[2])
+    play(song, 1.5)
+    top = top_in(first, song)
+    press(fl, song, 16, keys)
+    pre = 0.3 * 120 / 60
+    song.current_song_time = top - pre; tick(fl)
+    slot = keys.clip_slots[0]
+    assert slot.clip.is_recording
+    song.current_song_time = top + 4
+    press(fl, song, 16)                     # closes on the end of the loop, top + 16
+    assert fl._take['stop_at'] == top + 16  # Live ends it exactly there: no tail
+    # kick and hat a little early at the top, and the kick early at the end
+    slot.clip.notes = [Note(pre - 0.05, .1, KICK, 90), Note(pre - 0.1, .1, HAT),
+                       Note(pre + 16 - 0.04, .1, KICK, 120)]
+    settle(fl, song)
+    clip = slot.clip
+    assert (clip.loop_start, clip.loop_end, clip.start_marker) == (0.0, 16.0, 0.0)
+    assert notes_of(clip) == [(0.0, KICK, 120), (0.0, HAT, 100)]
+    assert in_step(clip, song, top, 16.0) and not any('moved' in m for m in fl.logs)
+
+
+def test_seam_can_be_turned_off():
+    song, fl, first = looping_first()
+    write_settings({'seam_ms': 0})
+    fl.run_polls()
+    keys = midi(song.tracks[2])
+    press(fl, song, 14, keys)
+    start = song.current_song_time
+    song.current_song_time = start + 14
+    press(fl, song, 16)
+    assert fl._take['stop_at'] == fl._take['end_at']
+    slot = keys.clip_slots[0]
+    slot.clip.notes = [Note(15.95, .1, KICK)]
+    settle(fl, song)
+    assert notes_of(slot.clip) == [(15.95, KICK, 100)]
+
+
+def test_cancelling_a_blinking_wait_cancels_live_s_launch():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    song.current_song_time += 13            # 3 beats before the top: a line on it
+    press(fl, song, 16, keys)
+    slot = keys.clip_slots[0]
+    assert slot.is_triggered
+    assert press(fl, song, 16) == 'FirstLoop: cancelled - it had not started yet'
+    assert not slot.is_triggered and keys.stopped
+    song.current_song_time += 10
+    assert not slot.has_clip and fl._take is None
+
+
+def test_redo_while_blinking_starts_over_waiting():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    song.current_song_time += 13
+    press(fl, song, 16, keys)
+    slot = keys.clip_slots[0]
+    assert slot.is_triggered
+    press(fl, song, 15)
+    assert slot.is_triggered and 'start_at' in fl._take and not slot.has_clip
+
+
+def test_if_live_does_not_end_on_the_line_firstloop_does():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    song.current_song_time += 13
+    top = top_in(first, song)
+    press(fl, song, 16, keys)
+    song.current_song_time = top; tick(fl)  # Live starts it on the top
+    song.current_song_time = top + 13
+    press(fl, song, 16)
+    slot = keys.clip_slots[0]
+    assert fl._take['live_stops']
+    slot.pending = None                     # Live dropped it
+    song.current_song_time = top + 16; tick(fl)
+    fired = []
+    fire = slot.fire
+    slot.fire = lambda: (fired.append(song.current_song_time), fire())
+    tick(fl, 25)
+    assert fired and 'did not end' in ' '.join(fl.logs)
+
+
+def test_seam_setting_is_checked():
+    cfg, problems = S.check({'seam_ms': 400})
+    assert cfg['seam_ms'] == 80 and problems
+    cfg, problems = S.check({'seam_ms': 120})
+    assert cfg['seam_ms'] == 120 and not problems
+
+
+def test_tempo_knob_and_reset_work_while_the_tempo_is_held():
+    song, fl, first = looping_first()
+    song.record_mode = True
+    tempo_lane(song, fl, 125.0)
+    press(fl, song, 14, song.tracks[2]); tick(fl)
+    turn(fl, 'A1', 64, 66)                  # +2 steps of 0.5 BPM
+    tick(fl, 3)
+    assert abs(song.tempo - 121.0) < 1e-6
+    press(fl, song, 12, bank='B')           # tempo back to the first loop
+    tick(fl, 3)
+    assert abs(song.tempo - 120.0) < 1e-6
+
+
+def test_first_loop_tempo_survives_the_tempo_lane_after_bar_1_moves():
+    song, fl = setup()
+    song.record_mode = True
+    tempo_lane(song, fl, 125.0)
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); tick(fl)
+    play(song, 7.3); press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - fl._first_info['tempo']) < 0.01 and abs(song.tempo - 125.0) > 1.0
+
+
+def test_held_tempo_lets_go():
+    song, fl, first = looping_first()
+    song.record_mode = True
+    press(fl, song, 14, song.tracks[2])
+    assert fl._held_tempo is not None
+    fl._held_tempo = (fl._held_tempo[0], 0.0)   # its time is up
+    tick(fl)
+    song.tempo = 90.0                       # set by hand in Live afterwards
+    tick(fl, 3)
+    assert fl._held_tempo is None and song.tempo == 90.0
+
+
+def test_without_arrangement_record_the_jump_leaves_it_alone():
+    song, fl = setup()
+    song.record_mode = False
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 7.3); press(fl, song, 16)
+    assert song.record_mode is False
+
+
+def test_redo_deletes_a_take_while_it_records():
+    # so Arrangement Record keeps it, as when deleting it by hand
+    song, fl = setup()
+    drums = song.tracks[0]
+    press(fl, song, 16, drums); play(song, 3)
+    slot = fl._take['slot']
+    first = slot.clip
+    stopped = []
+    slot.stop = lambda: stopped.append(1)
+    press(fl, song, 15)
+    assert all(s.clip is not first for s in drums.clip_slots) and not stopped and fl._take is not None
 
 
 def test_cancel_and_redo():
     song, fl = setup()
     keys = song.tracks[2]
     press(fl, song, 16, song.tracks[0]); play(song, 8); press(fl, song, 16); settle(fl, song)
-    assert press(fl, song, 16, keys).endswith('tempo stays 120.00)')
+    assert press(fl, song, 14, keys).endswith('(ends on a bar)')
     assert press(fl, song, 16) == 'FirstLoop: cancelled'
     settle(fl, song)
     assert not any(s.has_clip for s in keys.clip_slots)
-    press(fl, song, 16, keys)
-    first = fl._take['slot']
+    press(fl, song, 14, keys)
+    first = fl._take['slot'].clip
     play(song, 2)
     press(fl, song, 15)                     # redo while recording
     settle(fl, song)
-    assert not first.has_clip and fl._take is not None and len(song.tracks) == 3
+    # the take is gone; the new one may record in the same, now empty, slot
+    assert all(s.clip is not first for s in keys.clip_slots)
+    assert fl._take is not None and fl._take['slot'].clip is not first and len(song.tracks) == 3
 
 
 def test_deleting_the_first_loop_lets_any_track_set_the_tempo():
@@ -249,9 +1076,9 @@ def test_layer_gets_a_new_track():
     song, fl = setup()
     drums, mic, _ = song.tracks
     press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
-    press(fl, song, 16, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
+    press(fl, song, 14, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
     assert len(song.tracks) == 3            # mic wasn't playing yet: no copy
-    press(fl, song, 16, mic)
+    press(fl, song, 14, mic)
     copy_track = song.tracks[2]
     assert len(song.tracks) == 4 and song.view.selected_track is copy_track
     assert not mic.arm and copy_track.arrangement_clips == []
@@ -277,10 +1104,12 @@ def test_sections_keep_their_pads():
     assert fl._sections[0].name == 'Section 1' and fl._sections[1] is s2
 
 
-def test_pads_work_on_every_bank():
+def test_banks_a_and_b_are_used_and_c_is_free():
     setup()
-    assert sorted(BE.REG) == sorted(n + o for n in [36 + i for i in range(8)] + [48, 50, 51] for o in (0, 16, 32))
-
+    bank_a = [36 + i for i in range(8)] + [48, 49, 50, 51]
+    bank_b = [35 + 16 + p for p in (9, 11, 12, 13, 14, 15, 16)]
+    assert sorted(BE.REG) == sorted(bank_a + bank_b)    # notes 68-83 (bank C) reach the tracks
+    assert sorted(EE.KNOBS) == sorted(S.DEFAULTS['knob_ccs'])
 
 
 # --------------------------------------------------- settings, status, names --
@@ -288,13 +1117,17 @@ def test_settings_check_falls_back_per_value():
     cfg, problems = S.check({})
     assert cfg == S.DEFAULTS and problems == []
     cfg, problems = S.check({'bars': 8, 'bpm_min': 'fast', 'align_grid': 1, 'channel': 17,
-                             'colour': 'red', 'pads': {'16': 'loop', '17': 'redo', '2': 'dance'}})
+                             'colour': 'red', 'pads': {'16': 'loop', '17': 'redo', '2': 'dance', 'b3': 'mute'}})
     assert cfg['bars'] == 8 and cfg['bpm_min'] == 80.0 and cfg['align_grid'] is True
-    assert cfg['channel'] == 10 and cfg['pads'] == {'16': 'loop'}
+    assert cfg['channel'] == 10 and cfg['pads'] == {'A16': 'loop', 'B3': 'mute'}   # old files: bank A
     assert len(problems) == 6
     cfg, problems = S.check({'bpm_min': 150, 'bpm_max': 100})
     assert (cfg['bpm_min'], cfg['bpm_max']) == (80.0, 160.0) and problems
-    assert S.section_pads({'9': 'section', '1': 'loop', '3': 'section'}) == [3, 9]
+    assert S.section_pads({'B1': 'section', 'A1': 'loop', 'A9': 'section', 'A3': 'section'}) == ['A3', 'A9', 'B1']
+    cfg, problems = S.check({'knobs': {'A1': 'pitch', 'D1': 'tempo', 'B7': 'tempo', 'C2': 'pan'},
+                             'knob_mode': 'steps', 'knob_ccs': [1, 2]})
+    assert cfg['knobs'] == {'A1': 'pitch'} and cfg['knob_mode'] == 'absolute'
+    assert cfg['knob_ccs'] == S.DEFAULTS['knob_ccs'] and len(problems) == 5
 
 
 def test_settings_save_keeps_only_changes():
@@ -309,10 +1142,10 @@ def test_settings_save_keeps_only_changes():
 def test_custom_pad_layout():
     pads = {'4': 'loop', '3': 'redo', '1': 'save_section', '9': 'section', '10': 'section'}
     song, fl = setup(settings={'pads': pads})
-    assert fl.msgs[0] == 'FirstLoop: ready (4 loop, 3 redo, 1 save section, 9-10 sections)'
-    assert sorted(BE.REG) == sorted(35 + p + o for p in (1, 3, 4, 9, 10) for o in (0, 16, 32))
-    assert 'no section 1 yet - pad 1 saves' in press(fl, song, 9)
-    assert 'section 1 (pad 9)' in press(fl, song, 1)
+    assert fl.msgs[0] == 'FirstLoop: ready (A4 loop, A3 redo, A1 save section, A9-10 sections, left pedal loop now, middle pedal loop)'
+    assert sorted(BE.REG) == sorted(35 + p for p in (1, 3, 4, 9, 10))
+    assert 'no section 1 yet - pad A1 saves' in press(fl, song, 9)
+    assert 'section 1 (pad A9)' in press(fl, song, 1)
     press(fl, song, 4, song.tracks[0]); play(song, 8); press(fl, song, 4); settle(fl, song)
     assert abs(song.tempo - 120.0) < 1e-6
 
@@ -344,7 +1177,7 @@ def test_status_file_follows_what_happens():
     st = status(fl)
     assert st['running'] and st['state'] == 'idle' and st['first_loop'] is None
     assert st['selected_track'] == 'Drums - Organic' and st['tempo'] == 125.0
-    assert [x['pad'] for x in st['sections']] == list(range(1, 9))
+    assert [x['pad'] for x in st['sections']] == ['A%d' % n for n in range(1, 9)]
     press(fl, song, 16, drums)
     assert status(fl)['state'] == 'recording_first'
     play(song, 8); press(fl, song, 16)
@@ -352,10 +1185,10 @@ def test_status_file_follows_what_happens():
     settle(fl, song)
     st = status(fl)
     assert st['state'] == 'idle' and st['tempo'] == 120.0
-    assert st['first_loop'] == {'track': 'Drums - Organic', 'bars': 4}
+    assert st['first_loop'] == {'track': 'Drums - Organic', 'bars': 4, 'tempo': 120.0}
     press(fl, song, 13)
     st = status(fl)
-    assert st['sections'][0] == {'pad': 1, 'name': 'Section 1'} and st['sections'][1]['name'] is None
+    assert st['sections'][0] == {'pad': 'A1', 'name': 'Section 1'} and st['sections'][1]['name'] is None
     assert st['message'].startswith('saved what is playing')
     drums.clip_slots[0].clip = None
     assert status(fl)['first_loop'] is None
@@ -366,15 +1199,44 @@ def test_status_file_follows_what_happens():
 def test_presses_reach_the_status_at_once():
     song, fl = setup()
     assert status(fl)['press'] is None
-    BE.REG[35 + 3 + 16].l(100)              # pad 3 on bank B: no section yet
-    BE.REG[35 + 3 + 16].l(0)                # releasing it is not a press
+    BE.REG[35 + 11 + 16].l(100)             # pad 11 on bank B: metronome
+    BE.REG[35 + 11 + 16].l(0)               # releasing it is not a press
     with open(S.STATUS_PATH) as f:          # written by the press, before any poll
         st = json.load(f)
-    assert st['press'] == {'pad': 3, 'bank': 'B', 'count': 1}
-    assert 'no section 3 yet' in st['message']
+    assert st['press'] == {'pad': 11, 'bank': 'B', 'count': 1}
+    assert st['message'] == 'metronome on' and st['metronome'] is True
     press(fl, song, 16, song.tracks[0])
     st = status(fl)
     assert st['press'] == {'pad': 16, 'bank': 'A', 'count': 2} and st['state'] == 'recording_first'
+
+
+def test_panel_opens_once_when_live_starts():
+    song, fl = setup()
+    for _ in range(FL.PANEL_DELAY_POLLS - 1):
+        fl.run_polls()
+    assert LAUNCHES == []
+    for _ in range(20):
+        fl.run_polls()
+    assert LAUNCHES == [os.getpid()]          # Live's process, so it closes with Live
+
+
+def test_panel_can_be_left_closed():
+    song, fl = setup(settings={'open_panel_with_live': False})
+    for _ in range(20):
+        fl.run_polls()
+    assert LAUNCHES == []
+
+
+def test_panel_that_cannot_start_is_reported():
+    song, fl = setup()
+
+    def fail(pid):
+        raise OSError('no pythonw.exe or python.exe on PATH')
+    FL._launch_panel = fail
+    for _ in range(FL.PANEL_DELAY_POLLS):
+        fl.run_polls()
+    assert 'could not open the panel' in fl.msgs[-1]
+    assert status(fl)['running']                # the poll goes on
 
 
 def test_names_in_live():
@@ -382,12 +1244,12 @@ def test_names_in_live():
     drums, mic, _ = song.tracks
     press(fl, song, 16, drums); play(song, 8); press(fl, song, 16); settle(fl, song)
     clip = drums.clip_slots[0].clip
-    assert clip.name == '★ first loop (4 bars)' and clip.color == FL.FIRST_LOOP_COLOR
+    assert clip.name == '>> first loop (4 bars)' and clip.color == FL.FIRST_LOOP_COLOR
     for _ in range(2):
-        press(fl, song, 16, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
+        press(fl, song, 14, mic); play(song, 4); press(fl, song, 16); settle(fl, song)
         mic = song.view.selected_track
     assert [t.name for t in song.tracks] == ['Drums - Organic', 'Mic - Clean', 'Mic - Clean 2', 'S61 - Keys']
-    press(fl, song, 16, mic)                # a layer on the layer
+    press(fl, song, 14, mic)                # a layer on the layer
     assert song.view.selected_track.name == 'Mic - Clean 3'
 
 
@@ -405,7 +1267,211 @@ def test_layer_names():
     assert FL._layer_name('Mic 2', ['Mic', 'Drums']) == 'Mic 3'
     assert FL._layer_name('Mic', ['Mic 2', 'Mic 5']) == 'Mic 6'
     assert FL._layer_name('Synth 80', ['Drums']) == 'Synth 80 2'
-    assert FL._pads_text([1, 2, 3, 5, 9, 10]) == '1-3, 5, 9-10'
+    assert FL._keys_text(['A1', 'A2', 'A3', 'A5', 'A9', 'A10', 'B1']) == 'A1-3, A5, A9-10, B1'
+
+
+# ------------------------------------------------------- helpers and knobs --
+def first_loop(fl, song):
+    press(fl, song, 16, song.tracks[0]); play(song, 8); press(fl, song, 16); settle(fl, song)
+    song.tempo = round(song.tempo, 6)        # 120.0, not 119.99999999
+
+
+def test_helper_pads():
+    song, fl = setup()
+    drums, mic, keys = song.tracks
+    press(fl, song, 16, mic)                # recording: no undo or stopping in the middle
+    assert 'finish (or redo) the loop first' in press(fl, song, 16, bank='B')
+    assert 'finish (or redo)' in press(fl, song, 9, bank='B')
+    assert 'sets the tempo when it closes' in press(fl, song, 12, bank='B')
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert press(fl, song, 16, bank='B') == 'FirstLoop: undo' and song.undone == 1
+    song.can_undo = False
+    assert 'nothing to undo' in press(fl, song, 16, bank='B')
+    assert press(fl, song, 15, bank='B') == 'FirstLoop: muted "Mic - Clean"' and mic.mute
+    press(fl, song, 15, bank='B')
+    assert not mic.mute
+    assert press(fl, song, 14, bank='B') == 'FirstLoop: selected "S61 - Keys"'
+    press(fl, song, 14, bank='B')
+    assert song.view.selected_track is keys        # stays on the last track
+    press(fl, song, 13, bank='B'); press(fl, song, 13, bank='B'); press(fl, song, 13, bank='B')
+    assert song.view.selected_track is drums
+    song.view.selected_track = song.master_track
+    assert 'no mute' in press(fl, song, 15, bank='B')
+    press(fl, song, 13, bank='B')
+    assert song.view.selected_track is keys        # from the master: the last track
+    press(fl, song, 9, bank='B')
+    assert song.stopped == 1
+    press(fl, song, 11, bank='B')
+    assert song.metronome
+    song.tempo = 133.0
+    assert press(fl, song, 12, bank='B') == 'FirstLoop: tempo back to 120.00 BPM' and song.tempo == 120.0
+
+
+def test_tempo_reset_needs_a_first_loop():
+    song, fl = setup()
+    assert 'no first loop' in press(fl, song, 12, bank='B')
+
+
+def test_knobs_absolute():
+    song, fl = setup()
+    first_loop(fl, song)
+    mic = song.tracks[1]
+    song.view.selected_track = mic
+    turn(fl, 'A1', 64)                      # the first value only says where the knob is
+    assert song.tempo == 120.0
+    assert turn(fl, 'A1', 68) == 'FirstLoop: tempo 122.00 BPM'
+    turn(fl, 'A1', 60)
+    assert song.tempo == 118.0
+    turn(fl, 'A2', 100, 90)
+    assert abs(mic.mixer_device.volume.value - (0.85 - 10 / 127.0)) < 1e-9
+    assert turn(fl, 'A3', 0, 127) == 'FirstLoop: "Mic - Clean" to Reverb 1.00'
+    turn(fl, 'A3', 127, 0, 20)              # stays within the range
+    assert abs(mic.mixer_device.sends[0].value - 20 / 127.0) < 1e-9
+    mic.mixer_device.sends = mic.mixer_device.sends[:1]
+    assert 'has no send B' in turn(fl, 'A4', 10, 20)
+    assert 'no rack on "Mic - Clean"' in turn(fl, 'A6', 10, 20)
+    rack = type('Rack', (), {'can_have_chains': True})()
+    rack.parameters = [Param(1, name='Device On'), Param(0.0, 0.0, 127.0, name='Filter')]
+    mic.devices = [type('Eq', (), {'parameters': []})(), rack]
+    assert turn(fl, 'A6', 30) == 'FirstLoop: "Mic - Clean" Filter 10.00'
+    assert 'knob B1 does nothing yet' in turn(fl, 'B1', 0, 5)
+    assert not any(l.startswith('FirstLoop: tempo ') for l in fl.logs)   # turning isn't logged
+
+
+def test_knobs_relative():
+    song, fl = setup(settings={'knob_mode': 'relative'})
+    first_loop(fl, song)
+    turn(fl, 'A1', 1, 1, 3)
+    assert song.tempo == 122.5
+    turn(fl, 'A1', 127, 126)
+    assert song.tempo == 121.0
+    turn(fl, 'A1', 0, 64)                   # no movement
+    assert song.tempo == 121.0
+
+
+def test_tempo_knob_waits_for_the_first_loop():
+    song, fl = setup()
+    press(fl, song, 16, song.tracks[0])
+    turn(fl, 'A1', 10, 30)
+    assert song.tempo == 125.0 and 'sets the tempo when it closes' in fl.msgs[-1]
+
+
+def test_pitch_knob():
+    song, fl = setup()
+    first_loop(fl, song)
+    drums, mic, _ = song.tracks
+    clip = drums.clip_slots[0].clip         # MIDI: the notes move
+    clip.notes = [Note(0, 1, 60), Note(1, 1, 125)]
+    turn(fl, 'A5', 0, 2)
+    assert [n.pitch for n in clip.notes] == [60, 125] and 'original pitch' in fl.msgs[-1]
+    assert turn(fl, 'A5', 3) == 'FirstLoop: "Drums - Organic" loop +1 st'
+    turn(fl, 'A5', 12)
+    assert [n.pitch for n in clip.notes] == [62, 127]   # the highest note stops at 127
+    audio = Clip()
+    audio.is_midi_clip, audio.is_recording = False, False
+    mic.clip_slots[1].clip = audio
+    song.view.selected_track = mic          # the clip playing on the selected track
+    assert turn(fl, 'A5', 6) == 'FirstLoop: "Mic - Clean" loop -2 st' and audio.pitch_coarse == -2
+    st = status(fl)
+    assert st['knob_values']['A5'] == '-2 st' and st['knob_values']['A1'] == '120.00 BPM'
+    assert st['knob_values']['A3'] == '0.00' and st['knob_values']['A6'] is None
+
+
+def test_knob_turns_reach_the_status():
+    song, fl = setup()
+    turn(fl, 'C6', 3)
+    turn(fl, 'C6', 4)
+    with open(S.STATUS_PATH) as f:          # written by the turn, before any poll
+        st = json.load(f)
+    assert st['turn'] == {'knob': 'C6', 'count': 1}
+    assert st['knobs'] == S.DEFAULTS['knobs'] and st['knob_channel'] == 1
+    assert status(fl)['turn'] == {'knob': 'C6', 'count': 1}   # the first value was no turn
+
+
+def test_knob_roles_follow_the_settings_file():
+    song, fl = setup()
+    write_settings({'knobs': {'B1': 'tempo'}})
+    fl.run_polls()
+    assert not fl._restart_needed
+    turn(fl, 'B1', 10, 12)
+    assert song.tempo == 126.0
+    assert 'does nothing yet' in turn(fl, 'A1', 10, 12)
+
+
+class FakePedal:
+    """Stands in for the Stream Deck Pedal: tests queue presses."""
+    def __init__(self):
+        self.queue, self.connected, self.closed = [], True, False
+
+    def poll(self):
+        out, self.queue = self.queue, []
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+def with_pedal(fl):
+    timer = fl._pedal_timer
+    assert timer.callback == fl._tick and timer.running and timer.interval == FL.PEDAL_TICK_MS
+    return fl._pedal, timer
+
+
+def step_on(pedal, timer, *pedals):
+    pedal.queue += list(pedals)
+    timer.tick()
+
+
+def test_pedal_reports():
+    import firstloop.pedal as P
+    up = (False, False, False)
+    assert P.pressed(up, bytes.fromhex('0100030000010000')) == ([2], (False, True, False))
+    # held down: not pressed again; let go: nothing
+    assert P.pressed((False, True, False), bytes.fromhex('0100030000010000'))[0] == []
+    assert P.pressed((False, True, False), bytes.fromhex('0100030000000000')) == ([], up)
+    assert P.pressed(up, bytes.fromhex('0100030001000100')) == ([1, 3], (True, False, True))
+    assert P.pressed(up, bytes.fromhex('02000300010000')) == ([], up)   # not a pedal report
+    assert P.pressed(up, b'\x01\x00') == ([], up)
+
+
+def test_middle_pedal_records_and_closes_a_loop():
+    song, fl = setup(tempo=530.9)
+    pedal, timer = with_pedal(fl)
+    song.view.selected_track = song.tracks[0]
+    step_on(pedal, timer, 2)
+    assert fl._take is not None and fl._take['set_tempo']
+    play(song, 8.0)
+    step_on(pedal, timer, 2)
+    settle(fl, song)
+    assert abs(song.tempo - 120.0) < 1e-6 and fl._take is None
+    with open(S.STATUS_PATH) as f:          # written by the press, before any poll
+        st = json.load(f)
+    assert st['pedal_press'] == {'pedal': 'P2', 'count': 2}
+    assert st['pedals'] == {'P1': 'loop_now', 'P2': 'loop'} and st['pedal_connected'] is True
+    step_on(pedal, timer, 3)                # the right one does nothing by default
+    assert status(fl)['pedal_press']['count'] == 2
+
+
+def test_pedal_jobs_follow_the_settings_file():
+    song, fl = setup()
+    pedal, timer = with_pedal(fl)
+    write_settings({'pedals': {'P1': 'metronome', 'P3': 'redo'}})
+    fl.run_polls()
+    assert not fl._restart_needed
+    step_on(pedal, timer, 1)
+    assert song.metronome is True and fl.msgs[-1] == 'FirstLoop: metronome on'
+    step_on(pedal, timer, 2)                # no longer the loop
+    assert fl._take is None
+    fl.disconnect()
+    assert pedal.closed and not timer.running
+
+
+def test_pedal_settings_are_checked():
+    cfg, problems = S.check({'pedals': {'p1': 'undo', 'P4': 'loop', 'P2': 'section', 'P3': 'fly'}})
+    assert cfg['pedals'] == {'P1': 'undo'}
+    assert len(problems) == 3
+    cfg, problems = S.check({'pedals': 'loop'})
+    assert cfg['pedals'] == S.DEFAULTS['pedals'] and problems
 
 
 if __name__ == '__main__':
