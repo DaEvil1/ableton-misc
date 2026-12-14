@@ -4,7 +4,7 @@ Tooling around live looping and improvising in Ableton Live 12.
 
 | Folder | What | Runs in |
 | --- | --- | --- |
-| [firstloop/](firstloop/) | MPD218 looping controller: first loop sets the tempo, redo, layers on new tracks, section pads, helper pads on bank B, knobs for tempo, volume, sends, pitch and a macro | Live itself (a Remote Script) |
+| [firstloop/](firstloop/) | MPD218 looping controller (and the Stream Deck Pedal for loops): first loop sets the tempo, redo, layers on new tracks, section pads, helper pads on bank B, knobs for tempo, volume, sends, pitch and a macro | Live itself (a Remote Script) |
 | [firstloop/panel.py](firstloop/panel.py) | Panel for FirstLoop: live pad map and settings. Opens with Live and closes with it, or use the FirstLoop shortcut | any Python 3: `pythonw firstloop\panel.py` |
 | [analysis/](analysis/) | MIDI export, audio transcription and offline mixdowns of finished sets | a Python 3 venv, see `analysis/requirements.txt` |
 | [tools/live_test.py](tools/live_test.py), [tools/arrangement_test.py](tools/arrangement_test.py), [tools/liveprobe/](tools/liveprobe/) | Try FirstLoop in a running Live: LiveProbe (a control surface) presses its pads, turns its knobs, deletes clips and reports what Live has, the arrangement included; live_test.py runs the cases and checks the results, arrangement_test.py does the same with Arrangement Record on. Use a test set | LiveProbe in Live; `python tools/live_test.py --test-set` |

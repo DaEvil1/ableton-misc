@@ -208,45 +208,138 @@ def recording(st, name):
     return bool(clip and clip['is_recording'])
 
 
+def triggered(st, name):
+    # Live blinks a slot (or the clip in it) that waits for a launch quantization line
+    t = track_of(st, name)
+    if t is None:
+        return False
+    return bool(t['triggered_slots']) or any(c.get('is_triggered') for c in t['clips'])
+
+
+def audio_start(p, name):
+    """Song time where the recording clip's audio starts (Live starts a
+    little after FirstLoop fires it): the median of a few readings."""
+    seen = []
+    for _ in range(5):
+        st = p.r('state')
+        clip = clip_on(st, name)
+        if clip and clip['is_recording']:
+            seen.append(st['song_time'] - clip['playing_position'])
+        time.sleep(0.1)
+    if not seen:
+        raise RuntimeError('"%s" is not recording' % name)
+    return sorted(seen)[len(seen) // 2]
+
+
+def press_at(p, pad, beat):
+    """Press a pad once the song reaches a beat (to within about 0.1 beat)."""
+    while p.r('state')['song_time'] < beat:
+        time.sleep(0.02)
+    return p.r('press', pad=pad)
+
+
+def check_in_step(p, case, name, start, length, what='in step with what it was recorded over'):
+    # the audio recorded at song time t plays again at t, a whole number of loops later
+    st = p.r('state')
+    clip = clip_on(st, name)
+    # the loop's start (its start marker) is where it started
+    want = clip['loop_start'] + (clip['start_marker'] - clip['loop_start'] + st['song_time'] - start) % length
+    off = (clip['playing_position'] - want + length / 2) % length - length / 2
+    return case.check(abs(off) < 0.05, '%s (off by %.3f beats)' % (what, off))
+
+
 def case_layer(p, track):
-    case = Case('a layer on a playing loop gets its own track')
+    case = Case('loop now: a layer records at the press on its own track; a late close trims to the bar')
     first_loop(p, track, Case('(first loop for the layer)'), 120.0)
     p.r('select', track=track)
-    m = p.r('press', pad='A16')
+    m = p.r('press', pad='A14')
     case.check('recording on' in m, 'records a layer (%r)' % m)
     layer = p.r('state')['selected_track']
     case.check(layer != track, 'on a new track (%r)' % layer)
-    # Live starts recording on the launch quantization line
-    wait_for(p, 'the layer to start recording', lambda st: recording(st, layer))
-    time.sleep(4.5)
-    m = p.r('press', pad='A16')
-    case.check('loop on' in m, 'closes (%r)' % m)
-    st = wait_for(p, 'the layer to stop recording', lambda st: not recording(st, layer))
-    clip = clip_on(st, layer)
-    case.check(clip and clip['looping'], 'the layer loops (%s)' % clip)
+    wait_for(p, 'the layer to start recording at once', lambda st: recording(st, layer), secs=1.0)
+    start = p('state')['firstloop']['take']['start_beat']
+    audio = audio_start(p, layer)
+    case.notes.append('Live started recording %.3f beats after FirstLoop fired it' % (audio - start))
+    m = press_at(p, 'A14', start + 8.5)     # half a beat after bar 2 ended
+    case.check('in 0.0 s' in m or 'closing' not in m, 'ends at once, on bar 2 (%r)' % m)
+    wait_for(p, 'the layer to finish', lambda st: not recording(st, layer), secs=3.0)
+    time.sleep(1.0)
+    clip = clip_on(p.r('state'), layer)
+    if not case.check(clip is not None, 'a clip on the layer'):
+        return case
+    case.check(clip['looping'], 'the layer loops')
+    length = clip['loop_end'] - clip['loop_start']
+    case.check(abs(length - 8.0) < 1e-3, 'the layer is 2 bars (%.3f beats)' % length)
+    check_in_step(p, case, layer, audio, length)
+    time.sleep(5.0)
+    check_in_step(p, case, layer, audio, length, 'still in step after it wrapped')
     return case
 
 
-def case_early_close(p, track):
-    case = Case('closing a layer before Live starts recording it cancels it')
+def case_top(p, track):
+    case = Case('loop: a layer waits for the top, ends after whole loops, and plays in step')
     first_loop(p, track, Case('(first loop for the layer)'), 120.0)
-    if p.r('state')['clip_trigger_quantization'] in ('q_no_q', 'None'):
-        case.notes.append('launch quantization is None: Live records at once, nothing to try')
-        return case
+    time.sleep(2.0)                         # a quarter into the 8 s loop
     p.r('select', track=track)
     m = p.r('press', pad='A16')
+    case.check('records from the top' in m, 'waits for the top (%r)' % m)
     layer = p.r('state')['selected_track']
-    time.sleep(1.2)
-    st = p.r('state')
-    if recording(st, layer):
-        case.notes.append('Live had already started recording; try again')
+    time.sleep(0.5)
+    case.check(not recording(p.r('state'), layer), 'not recording before the top')
+    wait_for(p, 'Live to blink the slot', lambda st: triggered(st, layer) and not recording(st, layer), secs=9.0)
+    case.check(True, 'Live blinks the slot while it waits')
+    wait_for(p, 'the layer to start on the top', lambda st: recording(st, layer), secs=9.0)
+    take = p('state')['firstloop']['take']
+    top = take['top']
+    case.check(take['live_starts'] and abs(take['start_beat'] - top) < 1e-6, 'Live started it on its line')
+    audio = audio_start(p, layer)
+    case.check(abs(audio - top) < 0.02, 'recording starts on the top (%.4f beats off)' % (audio - top))
+    case.check(not triggered(p.r('state'), layer), 'no launch left blinking')
+    while p.r('state')['song_time'] < top + 1.0:
+        time.sleep(0.05)
+    case.check(recording(p.r('state'), layer), 'still recording past the top')
+    m = press_at(p, 'A16', top + 20.0)      # a quarter into the second time round
+    case.check('at the end of the loop' in m, 'records on to the end of the loop (%r)' % m)
+    st = wait_for(p, 'Live to blink the closing clip', lambda st: triggered(st, layer) or not recording(st, layer), secs=12.0)
+    case.check(triggered(st, layer), 'Live blinks the clip while it closes')
+    t = p('state')['firstloop']['take']
+    case.check(t is not None and t['live_stops'] and abs(t['blink_stop'] - (top + 32.0)) < 1e-6,
+               'Live ends it on the end of the loop (%r)' % (t and t['blink_stop']))
+    wait_for(p, 'the layer to finish', lambda st: not recording(st, layer), secs=12.0)
+    seen = p.r('state')['song_time'] - top
+    case.check(seen < 33.0, 'it ended on the line, not later (seen at %.2f)' % seen)
+    time.sleep(0.15)
+    check_in_step(p, case, layer, top, 32.0, 'in step at once, as it ends (no jump)')
+    time.sleep(1.0)
+    clip = clip_on(p.r('state'), layer)
+    if not case.check(clip is not None, 'a clip on the layer'):
         return case
+    length = clip['loop_end'] - clip['loop_start']
+    case.check(abs(length - 32.0) < 1e-3, 'the layer is twice the first loop (%.3f beats)' % length)
+    case.check(clip['looping'] and clip['is_playing'], 'the layer loops (%r)' % {
+        k: clip[k] for k in ('looping', 'is_playing', 'loop_start', 'loop_end', 'start_marker')})
+    # it starts on the top: recording started a little before it
+    check_in_step(p, case, layer, top, length)
+    time.sleep(9.0)
+    check_in_step(p, case, layer, top, length, 'still in step a loop later')
+    return case
+
+
+def case_wait_cancel(p, track):
+    case = Case('loop: pressing again while it waits for the top cancels it')
+    first_loop(p, track, Case('(first loop for the layer)'), 120.0)
+    time.sleep(2.0)
+    p.r('select', track=track)
+    p.r('press', pad='A16')
+    layer = p.r('state')['selected_track']
+    time.sleep(1.0)
     m = p.r('press', pad='A16')
-    case.check('had not started recording' in m, 'cancels (%r)' % m)
-    time.sleep(10.0)                        # past the next 4-bar line
+    case.check('had not started yet' in m, 'cancels (%r)' % m)
+    time.sleep(7.0)                         # past the top
     st = p('state')
     case.check(not recording(st['result'], layer), 'nothing records later')
     case.check(st['firstloop']['take'] is None, 'FirstLoop has no take')
+    case.check(st['result']['clip_trigger_quantization'] != 'q_no_q', 'launch quantization is back')
     return case
 
 
@@ -267,18 +360,111 @@ def case_knobs(p, track):
     return case
 
 
+def case_now_blink(p, track):
+    case = Case("loop now: blinks while it closes, FirstLoop ends it on the bar, Live's line changes nothing")
+    first_loop(p, track, Case('(first loop for the layer)'), 120.0)
+    p.r('select', track=track)
+    p.r('press', pad='A14')
+    layer = p.r('state')['selected_track']
+    wait_for(p, 'the layer to start recording at once', lambda st: recording(st, layer), secs=1.0)
+    start = p('state')['firstloop']['take']['start_beat']
+    m = press_at(p, 'A14', start + 5.0)     # a beat into bar 2: ends on bar 2's end
+    case.check('at the end of the bar' in m, 'closes at the end of the bar (%r)' % m)
+    st = wait_for(p, 'Live to blink the closing clip', lambda st: triggered(st, layer) or not recording(st, layer), secs=3.0)
+    case.check(triggered(st, layer), 'Live blinks the clip while it closes')
+    t = p('state')['firstloop']['take']
+    line = t and t['blink_stop']
+    case.check(t is not None and not t['live_stops'] and line and line > t['stop_at'],
+               "Live's line is after the end (%r, end %r)" % (line, t and t['stop_at']))
+    wait_for(p, 'the layer to finish', lambda st: not recording(st, layer), secs=4.0)
+    seen = p.r('state')['song_time'] - start
+    case.check(seen < 9.0, 'FirstLoop ended it on the bar (seen at %.2f)' % seen)
+    case.check(not triggered(p.r('state'), layer), 'the fire replaced the blinking stop')
+    time.sleep(1.0)
+    clip = clip_on(p.r('state'), layer)
+    length = clip['loop_end'] - clip['loop_start']
+    case.check(abs(length - 8.0) < 1e-3, 'the layer is 2 bars (%.3f beats)' % length)
+    if line:
+        while p.r('state')['song_time'] < line + 1.0:   # past Live's line: nothing happens there
+            time.sleep(0.2)
+        clip = clip_on(p.r('state'), layer)
+        case.check(clip['is_playing'] and not clip['is_recording'], "still looping after Live's line")
+        st = p('state')['firstloop']['take']
+        case.check(st is None, 'FirstLoop is done with it')
+    return case
+
+
+MIDI_TRACK = ['S61 - Keys']
+
+
+def case_top_midi(p, track):
+    case = Case('loop on MIDI: starts 0.3 s before the top, Live ends it on the loop, in step at once')
+    first_loop(p, track, Case('(first loop on audio)'), 120.0)
+    time.sleep(2.0)
+    midi = MIDI_TRACK[0]
+    p.r('select', track=midi)
+    m = p.r('press', pad='A16')
+    case.check('records from the top' in m, 'waits for the top (%r)' % m)
+    wait_for(p, 'Live to blink the slot', lambda st: triggered(st, midi) and not recording(st, midi), secs=9.0)
+    wait_for(p, 'the take to start', lambda st: recording(st, midi), secs=9.0)
+    take = p('state')['firstloop']['take']
+    top = take['top']
+    pre = 0.3 * p.r('state')['tempo'] / 60.0
+    case.check(not take['live_starts'] and top - take['start_beat'] > pre * 0.5,
+               'FirstLoop fired it before the top (%.3f beats)' % (top - take['start_beat']))
+    begin = audio_start(p, midi)
+    case.notes.append('Live started recording %.3f beats before the top' % (top - begin))
+    case.check(not triggered(p.r('state'), midi), 'the early fire replaced the blinking launch')
+    while p.r('state')['song_time'] < top + 1.0:
+        time.sleep(0.05)
+    case.check(recording(p.r('state'), midi), "still recording past Live's line at the top")
+    m = press_at(p, 'A16', top + 4.0)
+    t = p('state')['firstloop']['take']
+    case.check(t['live_stops'] or t['blink_stop'] is None, 'Live is to end it (%r)' % t)
+    wait_for(p, 'the take to finish', lambda st: not recording(st, midi), secs=12.0)
+    st = p.r('state')
+    case.check(st['song_time'] < top + 17.0, 'it ended on the end of the loop (seen at %.2f)' % (st['song_time'] - top))
+    clip = clip_on(st, midi)
+    case.notes.append('as it ended: loop %.4f-%.4f (the take, %.4f beats from where it began)'
+                      % (clip['loop_start'], clip['loop_end'], top + 16 - begin))
+    time.sleep(0.3)
+    clip = clip_on(p.r('state'), midi)
+    case.check((round(clip['loop_start'], 6), round(clip['loop_end'], 6)) == (0.0, 16.0)
+               and clip['start_marker'] < 0.01, 'loop 0-16 from its start (%r)' % {
+                   k: clip[k] for k in ('loop_start', 'loop_end', 'start_marker')})
+    check_in_step(p, case, midi, top, 16.0, 'in step at once, as it ends (no jump)')
+    time.sleep(8.5)
+    check_in_step(p, case, midi, top, 16.0, 'still in step a loop later')
+    return case
+
+
+def case_seam(p, track):
+    case = Case("seam: Live's MIDI notes at a loop's ends join up")
+    kick, hat, snare = 36, 42, 38
+    got = p.r('seam', track=MIDI_TRACK[0], start=0.0, length=16.0, window=0.16,
+              notes=[[kick, 0.02, 0.1, 90], [hat, 0.03, 0.1, 80], [snare, 8.0, 0.1, 100],
+                     [kick, 15.95, 0.1, 110], [hat, 16.08, 0.1, 70]])
+    notes = [(n[0], n[1], n[3]) for n in got['notes']]
+    case.check(got['joined'] == 4, '4 notes joined (%r)' % got['joined'])
+    case.check(sorted(notes) == [(kick, 0.0, 110), (snare, 8.0, 100), (hat, 0.03, 80)],
+               'one kick on the start, as loud as the loudest; one hat where it was hit (%r)' % notes)
+    return case
+
+
 CASES = {'slower': case_slower, 'faster': case_faster, 'cancel': case_cancel, 'redo': case_redo,
-         'delete': case_delete_noticed, 'delete_quick': case_delete_quick, 'layer': case_layer, 'early_close': case_early_close,
-         'knobs': case_knobs}
+         'delete': case_delete_noticed, 'delete_quick': case_delete_quick, 'layer': case_layer, 'top': case_top, 'wait_cancel': case_wait_cancel,
+         'knobs': case_knobs, 'now_blink': case_now_blink, 'seam': case_seam, 'top_midi': case_top_midi}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cases', nargs='*', help='any of: ' + ', '.join(CASES))
     ap.add_argument('--track', default='FP-90X')
+    ap.add_argument('--midi-track', default=MIDI_TRACK[0], help='a MIDI track for the seam case')
     ap.add_argument('--test-set', action='store_true', help='Live has a test set open: clips may be deleted')
     ap.add_argument('--state', action='store_true', help="print what Live has and stop")
     a = ap.parse_args()
+    MIDI_TRACK[0] = a.midi_track
     p = Probe()
     if a.state:
         print(json.dumps(p('state'), indent=1))
@@ -287,7 +473,9 @@ def main():
         sys.exit('the cases delete clips and tracks: open a test set in Live and add --test-set')
     st = p.r('state')
     tracks = [t['name'] for t in st['tracks']]
-    track = next((t for t in tracks if a.track.lower() in t.lower()), None)
+    # a group track ("FP-90x's") can't record: its arm is None
+    track = next((t['name'] for t in st['tracks']
+                  if a.track.lower() in t['name'].lower() and t['arm'] is not None), None)
     if track is None:
         sys.exit('no track like %r in %s' % (a.track, tracks))
     names = a.cases or list(CASES)

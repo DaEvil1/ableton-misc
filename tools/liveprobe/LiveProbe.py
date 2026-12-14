@@ -9,6 +9,7 @@
 import gc
 import json
 import os
+import sys
 import tempfile
 import time
 import traceback
@@ -114,7 +115,12 @@ class LiveProbe(ControlSurface):
         return {'message': fl._message,
                 'take': None if take is None else {
                     'set_tempo': take.get('set_tempo'), 'closed': 'closed_at' in take,
-                    'track': _name(take.get('track'))}}
+                    'track': _name(take.get('track')), 'mode': take.get('mode'),
+                    'waiting': 'start_at' in take, 'start_beat': take.get('start_beat'),
+                    'top': take.get('top'), 'end_at': take.get('end_at'), 'stop_at': take.get('stop_at'),
+                    'start_at': take.get('start_at'), 'blink_start': take.get('blink_start'),
+                    'blink_stop': take.get('blink_stop'), 'live_stops': take.get('live_stops', False),
+                    'live_starts': take.get('live_starts', False)}}
 
     def _track(self, track):
         song = self.song()
@@ -147,6 +153,7 @@ class LiveProbe(ControlSurface):
                 if s.has_clip:
                     slots.append(dict(_clip(s.clip), slot=i))
             tracks.append({'name': t.name, 'arm': _attr(t, 'arm'), 'playing_slot': t.playing_slot_index,
+                           'triggered_slots': [i for i, s in enumerate(t.clip_slots) if _attr(s, 'is_triggered')],
                            'fired_slot': _attr(t, 'fired_slot_index'), 'clips': slots,
                            'monitoring': _attr(t, 'current_monitoring_state'),
                            'arrangement': _arrangement(t), 'take_lanes': _take_lanes(t)})
@@ -272,6 +279,14 @@ class LiveProbe(ControlSurface):
             list(t.clip_slots)[slot].fire()
         return t.name
 
+    def _cmd_jump(self, track, beats, slot=0):
+        # move a playing clip's position by some beats (Clip.move_playing_pos)
+        song = self.song()
+        clip = list(self._track(track).clip_slots)[slot].clip
+        before = (song.current_song_time, clip.playing_position)
+        clip.move_playing_pos(beats)
+        return {'before': before, 'warping': _attr(clip, 'warping')}
+
     def _cmd_setting(self, key, value):
         # one FirstLoop setting, until Live restarts or settings.json changes
         fl = self._firstloop()
@@ -326,6 +341,25 @@ class LiveProbe(ControlSurface):
         _stop_clips_now(song)
         song.stop_playing()
         return True
+
+    def _cmd_seam(self, track, notes, start, length, window):
+        # a new MIDI clip with these notes ([pitch, time, duration,
+        # velocity]), its ends joined by FirstLoop's _join_seam; the notes it
+        # has then. The clip is deleted again.
+        t = self._track(track)
+        slot = next(s for s in t.clip_slots if not s.has_clip)
+        slot.create_clip(float(start + length + 1))
+        try:
+            clip = slot.clip
+            clip.add_new_notes(tuple(Live.Clip.MidiNoteSpecification(
+                pitch=p, start_time=float(s), duration=float(d), velocity=float(v)) for p, s, d, v in notes))
+            module = sys.modules[type(self._firstloop()).__module__]
+            joined = module._join_seam(clip, float(start), float(length), float(window))
+            got = sorted([n.pitch, round(n.start_time, 6), round(n.duration, 6), n.velocity]
+                         for n in clip.get_notes_extended(0, 128, -10000.0, 100000.0))
+        finally:
+            slot.delete_clip()
+        return {'joined': joined, 'notes': got}
 
     def _cmd_tempo(self, bpm):
         self.song().tempo = bpm
@@ -409,7 +443,7 @@ def _attr(obj, name, default=None):
 def _clip(c):
     d = {}
     for k in ('name', 'length', 'loop_start', 'loop_end', 'start_marker', 'end_marker', 'looping',
-              'is_recording', 'is_playing', 'is_audio_clip', 'playing_position'):
+              'is_recording', 'is_playing', 'is_triggered', 'is_audio_clip', 'playing_position'):
         d[k] = _attr(c, k)
     if d['is_audio_clip']:
         d['warping'] = _attr(c, 'warping')

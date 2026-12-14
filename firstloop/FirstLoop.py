@@ -24,6 +24,7 @@ from _Framework.ButtonElement import ButtonElement
 from _Framework.EncoderElement import EncoderElement
 from _Framework.InputControlElement import MIDI_NOTE_TYPE, MIDI_CC_TYPE
 
+from . import pedal as P
 from . import settings as S
 
 def _note(bank, n):
@@ -39,6 +40,17 @@ TEMPO_STEP = 0.5           # BPM per knob step
 PITCH_STEPS = 3            # knob steps per semitone
 TURN_STATUS_GAP = 0.1      # seconds; a turning knob updates the status at most this often
 AUDIO_END_MARGIN = 0.005   # seconds; the end warp marker stays this far inside the audio
+PEDAL_TICK_MS = 10         # how often the Stream Deck Pedal and a take's start/end are checked
+TEMPO_HOLD_SECS = 0.3      # how long the tempo is put back after switching Arrangement Record off and on
+GRACE_BEATS = 1.0          # a press this soon after a top (or the end of a bar or loop) counts as on it
+IN_STEP_BEATS = 0.005      # a finished loop this close to where it was recorded is in step
+JUMP_WAIT_TICKS = 10       # after moving a loop into step, wait this long before checking it again
+PREROLL_SECS = 0.3         # a loop that waits for the top starts recording this long before it
+LIVE_LAG_SECS = 0.25       # Live acts on an unquantized fire within this (0.01-0.3 beats seen)
+ON_GRID_BEATS = 0.05       # a top or loop end this close to a bar line is on it
+# Live's launch quantization lines, coarsest first: a slot fired with one
+# blinks in Live until the line
+GRID = (('q_8_bars', 8), ('q_4_bars', 4), ('q_2_bars', 2), ('q_bar', 1))
 
 
 def create_instance(c_instance):
@@ -52,8 +64,10 @@ class FirstLoop(ControlSurface):
         self._take = None
         self._saved = None
         self._last = None      # (track, slot) of the last finished loop, for redo
+        self._last_mode = 'top'  # how it started: 'top' (of the first loop) or 'now' (at the press)
         self._first = None     # (slot, clip) of the loop that set the tempo
         self._first_info = None  # its track name and bar count, for the panel
+        self._held_tempo = None  # (BPM, until): put back after Arrangement Record goes off and on
         self._message = ''
         self._polling = True
         self._poll_failed = False
@@ -61,6 +75,7 @@ class FirstLoop(ControlSurface):
         self._restart_needed = False
         self._last_press = None  # the last pad Live got from the MPD218, for the panel
         self._last_turn = None   # the last knob turned, for the panel
+        self._last_pedal = None  # the last pedal pressed, for the panel
         self._turn_written = 0.0
         self._knob_pos = {}      # last value of each knob in absolute mode
         self._pitch = [None, 0]  # the clip the pitch knob is changing, steps not yet a semitone
@@ -72,7 +87,7 @@ class FirstLoop(ControlSurface):
         self._cfg, self._problems = S.load()
         self._section_pads = S.section_pads(self._cfg['pads'])
         self._sections = [None] * len(self._section_pads)   # scene saved on each section pad
-        actions = {'loop': self._on_press, 'redo': self._on_redo,
+        self._actions = actions = {'loop': self._on_press, 'loop_now': self._on_press_now, 'redo': self._on_redo,
                    'save_section': self._on_save_section,
                    'undo': self._pressed(self._on_undo),
                    'mute': self._pressed(self._on_mute),
@@ -109,9 +124,27 @@ class FirstLoop(ControlSurface):
         self._say('ready (%s)' % self._layout_text())
         self._report_problems()
         self._schedule_poll()
+        self._pedal = P.Pedal()
+        self._pedal_failed = False
+        self._pedal_timer = None
+        try:
+            # schedule_message ticks every 100 ms, too coarse to start and
+            # close a loop on; Live's own timer is finer. It reads the pedal
+            # and starts and ends takes on the top of the loop or a bar.
+            self._pedal_timer = Live.Base.Timer(callback=self._tick, interval=PEDAL_TICK_MS, repeat=True)
+            self._pedal_timer.start()
+        except Exception:
+            self.log_message(traceback.format_exc())
+            self._say('no fine timer: the Stream Deck Pedal and later loops won\'t work (details in Log.txt)')
 
     def disconnect(self):
         self._polling = False
+        try:
+            if self._pedal_timer is not None:
+                self._pedal_timer.stop()
+            self._pedal.close()
+        except Exception:
+            pass
         try:
             for button, listener in self._buttons:
                 button.remove_value_listener(listener)
@@ -137,16 +170,19 @@ class FirstLoop(ControlSurface):
 
     def _layout_text(self):
         parts = []
-        for role, label in (('loop', 'loop'), ('redo', 'redo'), ('save_section', 'save section')):
+        for role, label in (('loop', 'loop'), ('loop_now', 'loop now'), ('redo', 'redo'),
+                            ('save_section', 'save section')):
             pads = self._pads_for(role)
             if pads:
                 parts.append('%s %s' % (_keys_text(pads), label))
         if self._section_pads:
             parts.append('%s sections' % _keys_text(self._section_pads))
-        others = [p for p, r in self._cfg['pads'].items() if r not in S.ROLES[:4]]
+        others = [p for p, r in self._cfg['pads'].items() if r not in S.LOOPING_ROLES]
         if others:
             parts.append('%s helpers' % _keys_text(sorted(others, key=S.sort_key)))
-        return ', '.join(parts) or 'no pads set up'
+        pedals = ['%s pedal %s' % (S.PEDAL_NAMES[k], S.ROLE_NAMES[r].lower())
+                  for k, r in sorted(self._cfg['pedals'].items())]
+        return ', '.join(parts + pedals) or 'no pads set up'
 
     def _report_problems(self):
         if not self._problems:
@@ -182,6 +218,73 @@ class FirstLoop(ControlSurface):
                 self.log_message(traceback.format_exc())
                 self._say('error: %s (details in Log.txt)' % e)
         return listener
+
+    def _tick(self):
+        try:
+            self._tempo_tick()
+        except Exception:
+            self._held_tempo = None
+            self.log_message(traceback.format_exc())
+        self._pedal_tick()
+        try:
+            self._take_tick()
+        except Exception as e:
+            self.log_message(traceback.format_exc())
+            self._say('error: %s (details in Log.txt)' % e)
+            self._take = None
+            self._restore_settings()
+
+    # ------------------------------------------------------------- tempo --
+    def _hold_tempo(self):
+        # Switching Arrangement Record off makes Live play the arrangement's
+        # tempo lane, and that may have an old tempo where the song is now
+        # (Live 12.4: the tempo jumped back to the set's tempo from before
+        # the first loop). Live applies it a moment later, so setting the
+        # tempo in the same tick doesn't stick; it is put back on the next
+        # ticks instead. Call before switching Arrangement Record off.
+        self._held_tempo = (self.song().tempo, time.time() + TEMPO_HOLD_SECS)
+
+    def _tempo_tick(self):
+        if self._held_tempo is None:
+            return
+        bpm, until = self._held_tempo
+        if time.time() > until:
+            self._held_tempo = None
+            return
+        song = self.song()
+        if abs(song.tempo - bpm) > 1e-3:
+            song.tempo = bpm
+
+    def _set_tempo(self, bpm):
+        # FirstLoop's own tempo changes: one made while the tempo is held
+        # becomes the held tempo, so it isn't undone
+        song = self.song()
+        song.tempo = max(20.0, min(999.0, bpm))
+        if self._held_tempo is not None:
+            self._held_tempo = (song.tempo, self._held_tempo[1])
+
+    def _pedal_tick(self):
+        try:
+            pressed = self._pedal.poll()
+        except Exception:
+            if not self._pedal_failed:      # log once, not every 10 ms
+                self._pedal_failed = True
+                self.log_message(traceback.format_exc())
+            return
+        for n in pressed:
+            key = 'P%d' % n
+            role = self._cfg['pedals'].get(key)
+            if not role:
+                continue
+            count = self._last_pedal['count'] + 1 if self._last_pedal else 1
+            self._last_pedal = {'pedal': key, 'count': count}
+            listener = self._actions[role]
+            listener(127)
+            listener(0)
+            try:
+                self._write_status()
+            except Exception:
+                pass            # the poll reports it
 
     # ------------------------------------------- settings file and status --
     def _schedule_poll(self):
@@ -234,6 +337,8 @@ class FirstLoop(ControlSurface):
         try:
             if take['track'] not in list(self.song().tracks):
                 return True
+            if 'start_at' in take:
+                return False            # waiting for the top: nothing fired yet
             slot = take['slot']
             if slot.has_clip:
                 take['seen'] = True
@@ -263,6 +368,10 @@ class FirstLoop(ControlSurface):
         take = self._take
         if take is None:
             state = 'idle'
+        elif 'start_at' in take:
+            state = 'waiting'
+        elif 'end_at' in take and 'closed_at' not in take:
+            state = 'closing'
         elif 'closed_at' in take:
             state = 'fitting'
         elif take['set_tempo']:
@@ -292,6 +401,9 @@ class FirstLoop(ControlSurface):
             'message': self._message,
             'press': self._last_press,
             'turn': self._last_turn,
+            'pedals': dict(self._cfg['pedals']),
+            'pedal_connected': self._pedal.connected,
+            'pedal_press': self._last_pedal,
         }
 
     def _write_status(self):
@@ -335,12 +447,16 @@ class FirstLoop(ControlSurface):
         song = self.song()
         return song.signature_numerator * 4.0 / song.signature_denominator
 
-    def _save_settings(self):
+    def _save_settings(self, first=True):
+        # FirstLoop starts and ends takes itself, so Live's launch
+        # quantization is off while it does; the first loop also records
+        # unquantized, as its length sets the tempo
         song = self.song()
         if self._saved is None:     # keep the user's own values across a redo
             self._saved = (song.clip_trigger_quantization, song.midi_recording_quantization)
         song.clip_trigger_quantization = Live.Song.Quantization.q_no_q
-        song.midi_recording_quantization = Live.Song.RecordingQuantization.rec_q_no_q
+        if first:
+            song.midi_recording_quantization = Live.Song.RecordingQuantization.rec_q_no_q
 
     def _restore_settings(self):
         if self._saved is None:
@@ -421,11 +537,20 @@ class FirstLoop(ControlSurface):
         return launch
 
     # ----------------------------------------------------------- presses --
-    def _on_press(self, value):
+    def _on_press_now(self, value):
+        self._on_press(value, 'now')
+
+    def _on_press(self, value, mode='top'):
+        # mode: how a later loop starts. 'top': on the first loop's next
+        # top, ending after whole loops; 'now': at the press, ending on a
+        # bar. The first loop always starts at the press.
         if not value:
             return
         try:
             take = self._take
+            if take is not None and 'end_at' in take and 'closed_at' not in take:
+                self._say('closing "%s" %s' % (take['track'].name, self._closing_text(take)))
+                return
             if take is not None and 'closed_at' in take:
                 if time.time() - take['closed_at'] < 2.0:
                     return              # still fitting the last loop
@@ -433,7 +558,7 @@ class FirstLoop(ControlSurface):
                 self._restore_settings()
             self._drop_gone_take()      # deleted in Live: this press records again
             if self._take is None:
-                self._start(layer=self._cfg['new_track_for_layers'])
+                self._start(layer=self._cfg['new_track_for_layers'], mode=mode)
             else:
                 self._close()
         except Exception as e:
@@ -455,21 +580,24 @@ class FirstLoop(ControlSurface):
             if gone is not None:
                 # deleted in Live while recording: record it again, like a redo
                 track = gone['track'] if gone['track'] in list(self.song().tracks) else None
-                self._start(track)
+                self._start(track, mode=gone.get('mode', 'top'))
                 return
             if take is not None:
                 if 'closed_at' in take:
                     return              # still fitting the loop; a moment later redo works
                 # redo while recording: throw this take away and start over
                 self._take = None
-                self._throw_away(take['slot'])
-                self._start(take['track'], set_tempo=take['set_tempo'])
+                if 'start_at' not in take:
+                    self._throw_away(take['slot'])
+                else:
+                    self._unblink(take)
+                self._start(take['track'], set_tempo=take['set_tempo'], mode=take['mode'])
             elif self._last is not None:
                 track, slot = self._last
                 self._last = None
                 if slot.has_clip:
                     slot.delete_clip()   # if this was the first loop, the next one sets the tempo again
-                self._start(track, slot)
+                self._start(track, slot, mode=self._last_mode)
             else:
                 self._say('no loop to redo')
         except Exception as e:
@@ -478,7 +606,7 @@ class FirstLoop(ControlSurface):
             self._take = None
             self._restore_settings()
 
-    def _start(self, track=None, slot=None, set_tempo=None, layer=False):
+    def _start(self, track=None, slot=None, set_tempo=None, layer=False, mode='top'):
         song = self.song()
         if track is None:
             track = song.view.selected_track
@@ -498,17 +626,57 @@ class FirstLoop(ControlSurface):
             slot = self._target_slot(track)
         if set_tempo is None:
             set_tempo = not self._first_exists()
+        self._save_settings(first=set_tempo)    # FirstLoop starts and ends the take itself
+        note = ''
+        top = None
+        if not set_tempo and mode == 'top':
+            top = self._next_top()
+            if top is None:
+                mode, note = 'now', ' (the first loop isn\'t playing, so from now)'
+        take = {
+            'set_tempo': set_tempo,
+            'mode': 'now' if set_tempo else mode,
+            'track': track,
+            'slot': slot,
+            'tempo': song.tempo,
+            'top': top[0] if top else None,     # song beat of the top it starts on
+            'cycle': top[1] if top else None,   # the first loop's length in beats
+        }
+        self._take = take
+        if top is not None and top[0] - song.current_song_time > self._tick_beats():
+            if armed_now:
+                track.arm = True    # armed now, so the input is heard; fired on the top
+            # The slot is fired on Live's launch quantization line at the
+            # top, so Live blinks it while it waits. Audio: Live starts the
+            # take on that line, exactly on the top. MIDI: FirstLoop fires
+            # it again a moment before, so a hit on the top (or a little
+            # early) is in the take; the loop still starts on the top.
+            take['top'] = self._bar_line(top[0], top[0])
+            take['midi'] = bool(_attr(track, 'has_midi_input', False))
+            take['start_at'] = take['top'] - (self._beats(PREROLL_SECS) if take['midi'] else 0.0)
+            self._blink_start(take)
+            self._say('"%s" records from the top of the loop, in %.1f s - press again to cancel'
+                      % (track.name, (top[0] - song.current_song_time) * 60.0 / song.tempo))
+            return
+        self._launch(take, armed_now)
         if set_tempo:
-            self._save_settings()   # start and stop exactly on the presses
+            self._say('recording the first loop on "%s" - press again to close it and set the tempo' % track.name)
+        elif take['mode'] == 'top':
+            self._say('recording on "%s" from the top - press again to close it (ends after whole loops)' % track.name)
+        else:
+            self._say('recording on "%s" - press again to close it (ends on a bar)%s' % (track.name, note))
+
+    def _launch(self, take, armed_now):
+        song = self.song()
+        track, slot = take['track'], take['slot']
         # With Arrangement Record on, Live doesn't start recording at once on
         # a track armed in the same moment: the press does nothing (seen in
         # Live 12.4). Arrangement Record is off while arming and launching,
         # and on again straight after: that records, and the arrangement
-        # keeps it. Only for a launch that starts at once; one that waits for
-        # the quantization line records anyway, and would be cancelled by it.
-        immediate = set_tempo or song.clip_trigger_quantization == Live.Song.Quantization.q_no_q
-        around = armed_now and immediate and bool(getattr(song, 'record_mode', False))
+        # keeps it.
+        around = armed_now and bool(getattr(song, 'record_mode', False))
         if around:
+            self._hold_tempo()
             song.record_mode = False
         try:
             if armed_now:
@@ -517,19 +685,66 @@ class FirstLoop(ControlSurface):
         finally:
             if around:
                 song.record_mode = True
-        self._take = {
-            'set_tempo': set_tempo,
-            'track': track,
-            'slot': slot,
-            'start_beat': song.current_song_time,
-            'start_wall': time.time(),
-            'tempo': song.tempo,
-            'was_playing': song.is_playing,
-        }
-        if set_tempo:
-            self._say('recording the first loop on "%s" - press again to close it and set the tempo' % track.name)
-        else:
-            self._say('recording on "%s" - press again to close the loop (tempo stays %.2f)' % (track.name, song.tempo))
+        self._started(take, song.current_song_time)
+
+    def _started(self, take, beat):
+        song = self.song()
+        take['start_beat'] = beat
+        take['start_wall'] = time.time()
+        take['was_playing'] = song.is_playing
+
+    def _tick_beats(self):
+        return self._beats(PEDAL_TICK_MS / 1000.0)
+
+    def _beats(self, secs):
+        return secs * self.song().tempo / 60.0
+
+    def _bar_line(self, beat, default=None):
+        # the bar line this beat is on (within ON_GRID_BEATS), else default
+        bpb = self._beats_per_bar()
+        line = round(beat / bpb) * bpb
+        return line if abs(line - beat) <= ON_GRID_BEATS else default
+
+    def _blink(self, take, ok, key='blink_start'):
+        """Fire the take's slot on the coarsest launch quantization whose
+        next line ok(line) accepts, so Live blinks it until then; the line
+        goes in take[key]. Returns the line, or None if none fits yet (a
+        later tick tries again)."""
+        song = self.song()
+        if key in take or not song.is_playing:
+            return None
+        bpb = self._beats_per_bar()
+        now = song.current_song_time
+        for name, bars in GRID:
+            size = bars * bpb
+            line = (math.floor(now / size + 1e-9) + 1) * size
+            if ok(line):
+                song.clip_trigger_quantization = getattr(Live.Song.Quantization, name)
+                try:
+                    take['slot'].fire()
+                finally:
+                    song.clip_trigger_quantization = Live.Song.Quantization.q_no_q
+                take[key] = line
+                return line
+        return None
+
+    def _next_top(self):
+        """(song beat, loop length in beats) of the first loop's next top;
+        a top passed less than GRACE_BEATS ago counts. None if the first
+        loop isn't playing."""
+        if not self._first_exists():
+            return None
+        slot, clip = self._first
+        if not _attr(clip, 'is_playing', False):
+            return None
+        length = clip.loop_end - clip.loop_start
+        if length <= 0:
+            return None
+        now = self.song().current_song_time
+        into = (clip.playing_position - clip.loop_start) % length
+        if into <= GRACE_BEATS:
+            return now - into, length
+        return now + length - into, length
 
     def _new_layer_track(self, src):
         # what you did by hand for the choir: copy the track, empty the copy
@@ -561,6 +776,14 @@ class FirstLoop(ControlSurface):
         slot = take['slot']
         old_tempo = take['tempo']
 
+        if 'start_at' in take:
+            # still waiting for the top: only the blinking launch to undo
+            self._take = None
+            self._unblink(take)
+            self._restore_settings()
+            self._say('cancelled - it had not started yet')
+            return
+
         wall = time.time() - take['start_wall']
         beats = song.current_song_time - take['start_beat']
         secs = beats * 60.0 / old_tempo if take['was_playing'] and beats > 0 else wall
@@ -579,16 +802,11 @@ class FirstLoop(ControlSurface):
             self._cancel_launch(take['track'], slot)
             self._take = None
             self._later(2, self._delete_cancelled, slot)
-            self._say('cancelled - Live had not started recording yet (it starts on the launch quantization line)')
+            self._say('cancelled - Live had not started recording yet (a count-in?)')
             return
 
         if not take['set_tempo']:
-            # a later loop: the tempo is already set, so Live ends the
-            # recording on the bar line as usual and the clip loops
-            slot.fire()
-            self._take = None
-            self._last = (take['track'], slot)
-            self._say('loop on "%s" - redo pad to record it again' % take['track'].name)
+            self._close_later_loop(take)
             return
 
         bars, tempo = self._fit(secs)
@@ -608,10 +826,242 @@ class FirstLoop(ControlSurface):
                     self._keep_arranging()
                 if slot.has_clip and not slot.clip.is_recording:
                     slot.clip.fire()    # restart the loop on the new bar 1
-        song.tempo = tempo              # after the jump, so Arrangement Record keeps it
+        self._set_tempo(tempo)          # after the jump, so Arrangement Record keeps it
         take['tries'] = 0
         self._later(1, self._finish)
         self._say('%d bars at %.2f BPM' % (bars, tempo))
+
+    def _close_later_loop(self, take):
+        # The tempo is set: the loop becomes whole loops of the first loop
+        # (started on its top) or whole bars (started at the press), counted
+        # from where it started. It records on to the end of the one you're
+        # in, or ends on the one just passed if you close within a beat of it.
+        song = self.song()
+        now = song.current_song_time
+        anchor = take['start_beat']
+        if take['top'] is not None and take['top'] > anchor:
+            anchor = take['top']        # fired a moment before the top: the loop starts on it
+        unit = take['cycle'] if take['mode'] == 'top' and take['cycle'] else self._beats_per_bar()
+        count = _whole(now - anchor, unit)
+        take['anchor'] = anchor
+        take['units'] = count
+        take['loop_beats'] = count * unit
+        end = anchor + count * unit
+        # On a bar line (a loop from the top, with bar 1 moved), Live ends
+        # the take itself on its launch quantization line, exactly there,
+        # and blinks it until then. Else FirstLoop ends it, a moment after
+        # the end on a MIDI track, so a hit on the end (a little late) is in
+        # the take and joins the start of the loop.
+        line = self._bar_line(end)
+        take['end_at'] = end if line is None else line
+        take['on_grid'] = line is not None and take['mode'] == 'top'
+        tail = 0.0
+        if not take['on_grid'] and _attr(take['track'], 'has_midi_input', False):
+            tail = self._beats(self._cfg['seam_ms'] / 1000.0)
+        take['stop_at'] = take['end_at'] + tail
+        if now >= take['stop_at'] - 1e-6 or not song.is_playing:
+            self._end_take(take)
+        else:
+            self._blink_stop(take)
+            self._say('closing "%s" %s' % (take['track'].name, self._closing_text(take)))
+
+    def _blink_start(self, take):
+        # Live blinks the empty slot until its line: the top itself if a
+        # line is there with none before it, else a line after the top (the
+        # early fire comes first). Any line before the top would start the
+        # take there, so until that line has passed nothing blinks.
+        top, late = take['top'], take['start_at'] + self._beats(LIVE_LAG_SECS) - 1e-6
+        if self._blink(take, lambda line: abs(line - top) < 1e-6) is not None:
+            take['live_starts'] = not take['midi']
+        elif take['midi'] or self._bar_line(top) is None:
+            # FirstLoop fires it itself: any line after that will do
+            self._blink(take, lambda line: line >= late)
+        # else audio, with the top on a bar line: wait for a line on the top,
+        # so Live starts it exactly there
+
+    def _blink_stop(self, take):
+        # Live blinks the recording clip until it ends: on the loop's end
+        # (Live ends it there), else on a line after FirstLoop ends it
+        slot = take['slot']
+        if not (slot.has_clip and slot.clip.is_recording):
+            return
+        if take['on_grid']:
+            end = take['end_at']
+            if self._blink(take, lambda line: abs(line - end) < 1e-6, 'blink_stop') is not None:
+                take['live_stops'] = True
+        else:
+            late = take['stop_at'] + self._beats(LIVE_LAG_SECS)
+            self._blink(take, lambda line: line >= late, 'blink_stop')
+
+    def _closing_text(self, take):
+        song = self.song()
+        left = max(0.0, (take['end_at'] - song.current_song_time) * 60.0 / song.tempo)
+        what = 'loop' if take['mode'] == 'top' else 'bar'
+        return 'at the end of the %s, in %.1f s' % (what, left)
+
+    def _take_tick(self):
+        # every 10 ms: start a take on the top, end it on its last bar or
+        # loop, then put the loop in step with where it was recorded
+        take = self._take
+        if take is None:
+            return
+        song = self.song()
+        now = song.current_song_time
+        if 'start_at' in take:
+            slot = take['slot']
+            if take.get('live_starts') and song.is_playing:
+                if now < take['top']:
+                    return
+                if not (slot.has_clip and slot.clip.is_recording):
+                    if now < take['top'] + self._beats(LIVE_LAG_SECS):
+                        return          # Live starts it on its line: a moment more
+                    self.log_message('FirstLoop: Live did not start "%s" on the top; starting it now'
+                                     % take['track'].name)
+                    self._launch(take, armed_now=False)
+                else:
+                    self._started(take, take['top'])
+                del take['start_at']
+            elif now >= take['start_at'] - self._tick_beats() or not song.is_playing:
+                del take['start_at']
+                self._launch(take, armed_now=False)
+            else:
+                self._blink_start(take)
+                return
+            self._say('recording on "%s" from the top - press again to close it (ends after whole loops)'
+                      % take['track'].name)
+            return
+        if 'closed_at' not in take:
+            self._note_origin(take, now)
+        if 'end_at' not in take:
+            return
+        if 'closed_at' not in take:
+            if take.get('live_stops') and song.is_playing:
+                if now >= take['end_at']:
+                    self._end_take(take, fire=False)    # Live ends it on the line
+            elif now >= take['stop_at'] or not song.is_playing:
+                self._end_take(take)
+            else:
+                self._blink_stop(take)
+            return
+        if 'finishing' in take:
+            self._finish_later_loop(take)
+
+    def _note_origin(self, take, now):
+        # Where the recording really starts, in song time: Live starts it a
+        # little after the fire (0.01-0.3 beats in Live 12). The recording
+        # clip's position says so; the median of the last few readings.
+        slot = take['slot']
+        if take['set_tempo'] or now - take.get('start_beat', now) < 0.25:
+            return
+        if not (slot.has_clip and slot.clip.is_recording):
+            return
+        seen = take.setdefault('origins', [])
+        seen.append(now - _attr(slot.clip, 'playing_position', 0.0))
+        del seen[:-15]
+
+    def _end_take(self, take, fire=True):
+        take['closed_at'] = time.time()
+        take['finishing'] = 0
+        if fire:
+            take['slot'].fire()         # ends the recording now (launch quantization is off)
+
+    def _finish_later_loop(self, take):
+        slot = take['slot']
+        if not slot.has_clip:
+            self._take = None
+            self._restore_settings()
+            self._say('the loop being recorded was deleted - press loop to record again')
+            return
+        clip = slot.clip
+        if 'align' in take:
+            self._align(take, clip)
+            return
+        if clip.is_recording:
+            take['finishing'] += 1
+            if take.get('live_stops') and take['finishing'] == 20:
+                # Live should have ended it on the line 0.2 s ago
+                self.log_message('FirstLoop: Live did not end "%s" on the line; ending it now' % take['track'].name)
+                slot.fire()
+            if take['finishing'] > 300:  # 3 s
+                self._take = None
+                self._restore_settings()
+                self._say('the clip did not finish recording; left as it is')
+            return
+        # Live plays the clip on from its start, in step with where it was
+        # recorded (seen in Live 12.4). Its loop becomes the whole bars or
+        # loops from the anchor; _align then moves it back into step if the
+        # loop is shorter than the recording (a late close).
+        seen = sorted(take.get('origins') or [take['start_beat']])
+        origin = seen[len(seen) // 2]
+        start = max(0.0, take['anchor'] - origin)
+        length = take['loop_beats']
+        if clip.is_midi_clip:
+            try:
+                self._settle_midi(take, clip, start, length, origin)
+                return
+            except Exception:
+                self.log_message(traceback.format_exc())
+        _place_loop(clip, start, length, start)
+        take['align'] = {'origin': origin, 'start': start, 'wait': 3, 'jumps': 0}
+
+    def _settle_midi(self, take, clip, start, length, origin):
+        # Live plays a take on from the clip's beginning as it ends (seen in
+        # Live 12.4), which is in step only if the recording began exactly
+        # a loop (or whole loops) before it ended. It began a little early
+        # on a Loop (from the top) and ended a little late on a Loop now, so
+        # the notes go round the loop to where Live plays them: the loop
+        # becomes clip beats 0 to its length, and plays in step at once.
+        recorded = clip.loop_end            # the take's length, before the loop is set
+        if self._cfg['seam_ms'] > 0:
+            joined = _join_seam(clip, start, length, self._beats(self._cfg['seam_ms'] / 1000.0))
+            if joined:
+                self.log_message('FirstLoop: joined %d note%s at the ends of "%s"'
+                                 % (joined, 's' if joined != 1 else '', take['track'].name))
+        # what was played before the loop's start or after its end isn't in
+        # the loop (the seam has those near it); the rest goes round
+        notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+        outside = [n.note_id for n in notes if not start - 1e-6 <= n.start_time < start + length - 1e-6]
+        if outside:
+            clip.remove_notes_by_id(outside)
+            notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+        for n in notes:
+            n.start_time = _round_loop(n.start_time - recorded, length)
+        clip.apply_note_modifications(notes)
+        top = _round_loop(start - recorded, length)     # where the loop's start went
+        _place_loop(clip, 0.0, length, top)
+        # Live plays clip beat 0 where the take ended: origin + recorded
+        take['align'] = {'origin': origin + recorded, 'start': 0.0, 'wait': 3, 'jumps': 0}
+
+    def _align(self, take, clip):
+        # Live's clip position plays in the same song time we read it in, so
+        # the audio recorded at song time t plays again at t (whole loops on)
+        a = take['align']
+        if a['wait'] > 0:
+            a['wait'] -= 1
+            return
+        song = self.song()
+        length = take['loop_beats']
+        if clip.is_playing and a['jumps'] < 3:
+            want = a['start'] + (song.current_song_time - a['origin'] - a['start']) % length
+            off = (want - clip.playing_position + length / 2.0) % length - length / 2.0
+            if abs(off) > IN_STEP_BEATS:
+                try:
+                    clip.move_playing_pos(off)      # unquantized
+                except Exception:
+                    self.log_message(traceback.format_exc())
+                    a['jumps'] = 3
+                    return
+                a['jumps'] += 1
+                a['wait'] = JUMP_WAIT_TICKS
+                self.log_message('FirstLoop: moved "%s" %.3f beats into step' % (take['track'].name, off))
+                return
+        self._take = None
+        self._last = (take['track'], take['slot'])
+        self._last_mode = take['mode']
+        self._restore_settings()
+        what = ('%d x the loop' % take['units'] if take['mode'] == 'top'
+                else '%d bar%s' % (take['units'], 's' if take['units'] != 1 else ''))
+        self._say('%s on "%s" - redo pad to record it again' % (what, take['track'].name))
 
     def _keep_arranging(self):
         # Moving the song position stops Arrangement Record from keeping
@@ -620,6 +1070,7 @@ class FirstLoop(ControlSurface):
         # arrangement then skips the bit of a bar the jump skipped.
         song = self.song()
         try:
+            self._hold_tempo()
             song.record_mode = False
             song.record_mode = True
         except Exception:
@@ -637,6 +1088,12 @@ class FirstLoop(ControlSurface):
             self.log_message(traceback.format_exc())
         slot.stop()
         self._later(2, self._delete_cancelled, slot)
+
+    def _unblink(self, take):
+        # a take that waited for the top but never started: cancel the
+        # launch Live is blinking for, if there is one
+        if 'blink_start' in take and not take['slot'].has_clip:
+            self._cancel_launch(take['track'], take['slot'])
 
     def _cancel_launch(self, track, slot):
         # Stopping the empty slot doesn't cancel its pending recording (seen
@@ -739,7 +1196,7 @@ class FirstLoop(ControlSurface):
         if not (self._first_info and self._first_exists()):
             self._say('no first loop to take the tempo from')
             return
-        self.song().tempo = self._first_info['tempo']
+        self._set_tempo(self._first_info['tempo'])
         self._say('tempo back to %.2f BPM' % self._first_info['tempo'])
 
     # ------------------------------------------------------------- knobs --
@@ -781,7 +1238,7 @@ class FirstLoop(ControlSurface):
         if self._first_loop_tempo_busy(log=False):
             return
         song = self.song()
-        song.tempo = max(20.0, min(999.0, song.tempo + step * TEMPO_STEP))
+        self._set_tempo(song.tempo + step * TEMPO_STEP)
         self._say('tempo %.2f BPM' % song.tempo, log=False)
 
     def _turn_volume(self, step):
@@ -929,7 +1386,7 @@ class FirstLoop(ControlSurface):
                                  % (old_len, loop_beats * take['tempo'] / song.tempo, song.tempo))
                 k = song.tempo / take['tempo']
             elif abs(song.tempo - exact) > 0.001:
-                song.tempo = max(20.0, min(999.0, exact))
+                self._set_tempo(exact)
 
             if clip.is_midi_clip:
                 self._scale_midi(clip, k, loop_beats)
@@ -1040,6 +1497,81 @@ def _launch_panel(live_pid):
     flags = 0x00000008 | 0x00000200 if os.name == 'nt' else 0   # detached, own process group
     subprocess.Popen([exe, os.path.join(S.HERE, 'panel.py'), '--live-pid', str(live_pid)],
                      cwd=S.HERE, close_fds=True, creationflags=flags)
+
+
+def _whole(beats, unit):
+    """How many units long a loop of `beats` is: up to the end of the unit
+    it's in, or the one just passed if it's less than GRACE_BEATS into the
+    next. At least one."""
+    done = int(math.floor(beats / unit + 1e-9))
+    if done >= 1 and beats - done * unit <= GRACE_BEATS:
+        return done
+    return done + 1
+
+
+def _round_loop(beat, length):
+    # beat, a whole number of loops on or back, into 0 <= beat < length
+    beat = beat % length
+    return 0.0 if length - beat < 1e-6 or beat < 1e-9 else beat
+
+
+def _join_seam(clip, start, length, window):
+    """Notes hit at a loop's start and end are the same hit, a loop apart:
+    every note within `window` beats of the start (before or after it) or
+    of the end (wrapped round to the start) joins the others of its pitch
+    as one note, on the earliest of them but not before the start, as loud
+    as the loudest. Notes before the start or past the end would otherwise
+    not play; one hit at both ends would play twice. Returns how many notes
+    were joined (each kept one, and each one removed)."""
+    if window <= 0 or length <= 4 * window:
+        return 0
+    end = start + length
+    notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+    by_pitch = {}
+    for n in notes:
+        t = n.start_time
+        if start - window <= t < start + window:
+            at = t
+        elif end - window <= t < end + window:
+            at = t - length             # a loop later: the same spot as the start
+        else:
+            continue
+        by_pitch.setdefault(n.pitch, []).append((at, n))
+    moves, drop = {}, []                # note_id: (start, velocity)
+    for group in by_pitch.values():
+        group.sort(key=lambda g: g[0])
+        at, keep = group[0]
+        at = max(start, at)
+        loudest = max(getattr(n, 'velocity', 0) for _, n in group)
+        if abs(keep.start_time - at) > 1e-9 or len(group) > 1:
+            moves[keep.note_id] = (at, loudest)
+        drop += [n.note_id for _, n in group[1:]]
+    if not moves:
+        return 0
+    if drop:            # first, so a moved note never lands on one still there
+        clip.remove_notes_by_id(drop)
+    notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+    for n in notes:
+        if n.note_id in moves:
+            n.start_time, velocity = moves[n.note_id]
+            n.velocity = max(getattr(n, 'velocity', 0), velocity)
+            n.duration = min(n.duration, length)
+    clip.apply_note_modifications(notes)
+    return len(moves) + len(drop)
+
+
+def _place_loop(clip, start, length, play_at):
+    # in an order Live accepts: the loop's end may need to grow before its
+    # start moves, and the start marker must stay inside the clip
+    end = start + length
+    if clip.loop_end < end:
+        clip.end_marker = end
+        clip.loop_end = end
+    clip.loop_start = start
+    clip.loop_end = end
+    clip.end_marker = end
+    clip.start_marker = play_at
+    clip.looping = True
 
 
 def _name(obj):
