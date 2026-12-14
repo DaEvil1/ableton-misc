@@ -147,6 +147,9 @@
     transition: all .2s; pointer-events: none; }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
+  .pedals { display: grid; grid-template-columns: repeat(3, 132px); gap: 10px; }
+  .pedals .pad { height: 92px; }
+  .card.off .pedals { opacity: .55; }
   @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
   @media (max-width: 700px) { .grid { grid-template-columns: repeat(4, 1fr); } .knobs { grid-template-columns: repeat(2, 1fr); } }
 </style>
@@ -190,6 +193,12 @@
       <p class="hint" id="knobHint">Control Bank A, B or C. Click a knob to change what it does.</p>
       <div class="knobs" id="knobs"></div>
     </section>
+
+    <section class="card" id="pedalCard">
+      <div class="cardhead"><h2>Stream Deck Pedal</h2></div>
+      <p class="hint" id="pedalHint">Left, middle and right. Click a pedal to change what it does.</p>
+      <div class="pedals" id="pedals"></div>
+    </section>
     </div>
 
     <section class="card">
@@ -202,6 +211,8 @@
         <div class="range"><input type="number" id="bpm_min" min="20" max="999" step="1">&ndash;<input type="number" id="bpm_max" min="20" max="999" step="1"> BPM</div></div>
       <div class="field"><label>Cancel if closed within<small>A quick second press throws the take away</small></label>
         <div class="range"><input type="number" id="cancel_under_seconds" min="0" max="5" step="0.1"> s</div></div>
+      <div class="field"><label>Join MIDI notes at a loop's ends<small>A hit this close to the start or end of a later loop becomes one note on its start (0: off)</small></label>
+        <div class="range"><input type="number" id="seam_ms" min="0" max="250" step="10"> ms</div></div>
       <div class="field"><label>Move bar 1 to where the loop closes</label>
         <label class="switch"><input type="checkbox" id="align_grid"><span></span></label></div>
       <div class="field"><label>New track for each layer<small>Copies the track when it is already looping</small></label>
@@ -236,18 +247,20 @@
 <script>
 const ROWS = [[13, 14, 15, 16], [9, 10, 11, 12], [5, 6, 7, 8], [1, 2, 3, 4]];
 const BANKS = ['A', 'B', 'C'];
-const ROLES = [['loop', 'Loop', '--loop'], ['redo', 'Redo', '--redo'],
+const ROLES = [['loop', 'Loop (from the top)', '--loop'], ['loop_now', 'Loop now', '--loop'], ['redo', 'Redo', '--redo'],
                ['save_section', 'Save section', '--save'], ['section', 'Section', '--sec-on'], '-',
                ['undo', 'Undo', '--help'], ['mute', 'Mute selected track', '--help'],
                ['prev_track', 'Select track to the left', '--help'], ['next_track', 'Select track to the right', '--help'],
                ['stop_clips', 'Stop all clips', '--help'], ['metronome', 'Metronome on/off', '--help'],
                ['tempo_reset', "Back to the first loop's tempo", '--help'], '-',
                [null, 'Nothing', '--none']];
+const PEDALS = [['P1', 'Left'], ['P2', 'Middle'], ['P3', 'Right']];
+const PEDAL_ROLES = ROLES.filter(r => r === '-' || r[0] !== 'section');   // a pedal can't launch a section
 const KNOB_ROLES = [['tempo', 'Tempo'], ['volume', 'Volume'], ['send_a', 'Send A'], ['send_b', 'Send B'],
                     ['pitch', 'Pitch of the loop'], ['macro', 'Macro 1 of the rack'], '-', [null, 'Nothing']];
 const KNOB_HELP = { tempo: 'Live’s tempo', volume: 'selected track', send_a: 'selected track', send_b: 'selected track',
                     pitch: 'loop on the selected track', macro: 'first rack on the selected track' };
-const NUMBER_FIELDS = ['bars', 'bpm_min', 'bpm_max', 'cancel_under_seconds'];
+const NUMBER_FIELDS = ['bars', 'bpm_min', 'bpm_max', 'cancel_under_seconds', 'seam_ms'];
 const BOOL_FIELDS = ['align_grid', 'new_track_for_layers', 'name_in_live', 'open_panel_with_live'];
 const SEG_FIELDS = ['trigger_type', 'knob_mode'];
 
@@ -278,15 +291,19 @@ function padView(key, pads, st) {
     const s = ((st && st.sections) || []).find(x => x.pad === key);
     return s && s.name ? ['SECTION ' + n, s.name, 'section_filled'] : ['SECTION ' + n, 'empty', 'section'];
   }
-  if (role === 'loop') {
+  if (role === 'loop' || role === 'loop_now') {
+    const name = role === 'loop' ? 'LOOP' : 'LOOP NOW';
     const track = st && (st.take_track || st.selected_track);
     switch (st && st.state) {
-      case 'recording_first': return ['LOOP', 'REC • sets tempo\n' + track, 'recording'];
-      case 'recording': return ['LOOP', 'REC\n' + track, 'recording'];
-      case 'fitting': return ['LOOP', 'fitting…', 'fitting'];
+      case 'recording_first': return [name, 'REC • sets tempo\n' + track, 'recording'];
+      case 'waiting': return [name, 'waits for the top\n' + track, 'fitting'];
+      case 'recording': return [name, 'REC\n' + track, 'recording'];
+      case 'closing': return [name, 'REC to the end\n' + track, 'recording'];
+      case 'fitting': return [name, 'fitting…', 'fitting'];
     }
-    if (st && track) return ['LOOP', (st.first_loop ? 'records on\n' : 'sets tempo on\n') + track, 'loop'];
-    return ['LOOP', 'record / close', 'loop'];
+    const how = role === 'loop' ? 'from the top on\n' : 'from the press on\n';
+    if (st && track) return [name, (st.first_loop ? how : 'sets tempo on\n') + track, 'loop'];
+    return [name, role === 'loop' ? 'from the top' : 'from the press', 'loop'];
   }
   if (role === 'redo') return ['REDO', 'record the last\nloop again', 'redo'];
   if (role === 'save_section') {
@@ -347,6 +364,13 @@ function build() {
     b.addEventListener('click', e => openMenu(knobBank + k, b, 'Knob K' + k + ' on bank ' + knobBank, KNOB_ROLES, 'knobs'));
     $('knobs').appendChild(b);
   }
+  for (const [key, name] of PEDALS) {
+    const b = document.createElement('button');
+    b.className = 'pad'; b.id = 'pedal' + key;
+    b.innerHTML = '<span class="num"></span><span class="title"></span><span class="sub"></span>';
+    b.addEventListener('click', e => openMenu(key, b, name + ' pedal', PEDAL_ROLES, 'pedals'));
+    $('pedals').appendChild(b);
+  }
   for (const [id, set] of [['padBanks', b => { padBank = b; }], ['knobBanks', b => { knobBank = b; }]])
     for (const b of $(id).querySelectorAll('button')) b.addEventListener('click', () => { set(b.dataset.b); renderForm(false); });
   for (let c = 1; c <= 16; c++) { $('channel').add(new Option(c, c)); $('knob_channel').add(new Option(c, c)); }
@@ -404,6 +428,7 @@ function renderForm(updateInputs = true) {
   $('undo').disabled = !dirty();
   renderPads();
   renderKnobs();
+  renderPedals();
 }
 
 function renderPads() {
@@ -441,6 +466,24 @@ function renderKnobs() {
   const i = BANKS.indexOf(knobBank) * 6;
   $('knobHint').textContent = 'Control Bank ' + knobBank + ': CC ' + ccs.slice(i, i + 6).join(', ') + ' on channel ' +
     ((st && st.knob_channel) || draft.knob_channel) + '. This follows the MPD218 when you turn a knob. Click one to change it.';
+}
+
+function renderPedals() {
+  const st = server && server.live === 'running' ? server.status : null;
+  for (const [key, name] of PEDALS) {
+    const [title, sub, kind] = padView(key, draft.pedals, st);
+    const el = $('pedal' + key);
+    const hit = el.classList.contains('hit');
+    el.className = 'pad ' + kind + (draft.pedals[key] !== saved.pedals[key] ? ' edited' : '') + (hit ? ' hit' : '');
+    el.querySelector('.num').textContent = name;
+    el.querySelector('.title').textContent = title;
+    el.querySelector('.sub').textContent = sub;
+  }
+  const away = st && st.pedal_connected === false;
+  $('pedalCard').classList.toggle('off', !!away);
+  $('pedalHint').textContent = (away ? 'Not plugged in (FirstLoop looks for it every 2 s). ' : '') +
+    'Left, middle and right. Click a pedal to change what it does. The Stream Deck app still sees the pedal: ' +
+    'give the pedals FirstLoop uses no action there.';
 }
 
 function renderLive() {
@@ -482,7 +525,7 @@ function flash(el) {
 
 // flash a pad when Live gets a press from the MPD218 (only pads FirstLoop
 // uses), and show its bank: the MPD218 doesn't say when the bank changes
-let lastPress = undefined, lastTurn = undefined;
+let lastPress = undefined, lastTurn = undefined, lastPedal = undefined;
 function renderPress() {
   const st = server.live === 'running' ? server.status : null;
   const p = st && st.press || null;
@@ -501,6 +544,13 @@ function renderPress() {
     if (el && !el.classList.contains('hit')) flash(el);
   }
   lastTurn = turns;
+  const d = st && st.pedal_press || null;
+  const steps = d ? d.count : null;
+  if (lastPedal !== undefined && steps !== null && steps !== lastPedal) {
+    const el = $('pedal' + d.pedal);
+    if (el) flash(el);
+  }
+  lastPedal = steps;
 }
 
 function showProblems(list) {
@@ -521,6 +571,7 @@ async function poll() {
     connected = true;
     const wasDirty = dirty();
     saved = server.settings;
+    if (!saved.pedals) saved.pedals = {};   // a panel.py from before the pedal
     if (!draft || !wasDirty) { draft = copy(saved); renderForm(); }
     else renderForm(false);
     renderLive();
@@ -539,7 +590,9 @@ async function poll() {
 }
 
 async function save() {
-  if (!Object.values(draft.pads).includes('loop') && !confirm('No pad records loops. Save anyway?')) return;
+  const jobs = [...Object.values(draft.pads), ...Object.values(draft.pedals)];
+  if (!jobs.includes('loop') && !jobs.includes('loop_now') &&
+      !confirm('No pad or pedal records loops. Save anyway?')) return;
   const restart = server.restart_keys.some(k => canon(draft[k]) !== canon(saved[k]));
   try {
     const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },

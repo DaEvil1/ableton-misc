@@ -18,11 +18,13 @@ SETTINGS_PATH = os.path.join(HERE, 'settings.json')
 # FirstLoop writes what it is doing here; panel.py shows it
 STATUS_PATH = os.path.join(tempfile.gettempdir(), 'FirstLoop', 'status.json')
 
-# what a pad can do; the first four are the looping itself
-ROLES = ('loop', 'redo', 'save_section', 'section',
+# what a pad can do; LOOPING_ROLES are the looping itself, the rest helpers
+ROLES = ('loop', 'loop_now', 'redo', 'save_section', 'section',
          'undo', 'mute', 'prev_track', 'next_track', 'stop_clips', 'metronome', 'tempo_reset')
+LOOPING_ROLES = ('loop', 'loop_now', 'redo', 'save_section', 'section')
 ROLE_NAMES = {
     'loop': 'Loop',
+    'loop_now': 'Loop now',
     'redo': 'Redo',
     'save_section': 'Save section',
     'section': 'Section',
@@ -48,6 +50,12 @@ KNOB_NAMES = {
 
 BANKS = 'ABC'
 
+# the Stream Deck Pedal's pedals, left to right; a pedal can do what a pad
+# does, except launch a section
+PEDAL_KEYS = ('P1', 'P2', 'P3')
+PEDAL_NAMES = {'P1': 'left', 'P2': 'middle', 'P3': 'right'}
+PEDAL_ROLES = tuple(r for r in ROLES if r != 'section')
+
 # MPD218 pads (factory preset). The Pad Bank button switches between A, B
 # and C; the MPD218 then sends other notes for the same pads, so each bank
 # can do different things. Pads are named by bank and number, A1-C16:
@@ -59,13 +67,15 @@ BANKS = 'ABC'
 DEFAULTS = {
     'trigger_type': 'note',     # 'note' (pads, keys) or 'cc' (buttons sending CC)
     'channel': 10,              # 1-16; MPD218 pads send on channel 10
-    'pads': dict([('A16', 'loop'), ('A15', 'redo'), ('A13', 'save_section')]
+    'pads': dict([('A16', 'loop'), ('A14', 'loop_now'), ('A15', 'redo'), ('A13', 'save_section')]
                  + [('A%d' % n, 'section') for n in range(1, 9)]
                  + [('B16', 'undo'), ('B15', 'mute'), ('B13', 'prev_track'), ('B14', 'next_track'),
                     ('B12', 'tempo_reset'), ('B11', 'metronome'), ('B9', 'stop_clips')]),
     # the six knobs, K1-K6, on control banks A, B and C
     'knobs': {'A1': 'tempo', 'A2': 'volume', 'A3': 'send_a', 'A4': 'send_b',
               'A5': 'pitch', 'A6': 'macro'},
+    # the Stream Deck Pedal: P1-P3 are left, middle, right
+    'pedals': {'P1': 'loop_now', 'P2': 'loop'},
     'knob_mode': 'absolute',    # what the knobs send: 'absolute' (0-127) or 'relative' (steps)
     'knob_channel': 1,          # 1-16; MPD218 knobs send on channel 1
     # the CC each knob sends: K1-K6 on bank A, then B, then C (MPD218 factory preset)
@@ -75,6 +85,7 @@ DEFAULTS = {
     'bpm_max': 160.0,           # the bar count is halved or doubled
     'align_grid': True,         # move the bar grid so bar 1 = where you closed the loop
     'cancel_under_seconds': 1.0,  # a second press sooner than this cancels the take
+    'seam_ms': 80,              # MIDI notes this close to a later loop's start or end join up as one on its start (0: off)
     'new_track_for_layers': True,  # a loop on a track already playing one goes on a copy
     'name_in_live': True,       # mark the tempo-setting clip, number the layer tracks
     'open_panel_with_live': True,  # open panel.py's window when Live starts; it closes with Live
@@ -95,6 +106,7 @@ _RANGES = {
     'bpm_min': (20.0, 999.0),
     'bpm_max': (20.0, 999.0),
     'cancel_under_seconds': (0.0, 5.0),
+    'seam_ms': (0, 250),
 }
 
 
@@ -146,6 +158,12 @@ def check(raw):
             problems += pad_problems
             if pads is not None:
                 out['pads'] = pads
+            continue
+        if key == 'pedals':
+            pedals, pedal_problems = _check_pedals(value)
+            problems += pedal_problems
+            if pedals is not None:
+                out['pedals'] = pedals
             continue
         if key == 'knobs':
             knobs, knob_problems = _check_knobs(value)
@@ -203,6 +221,23 @@ def _check_pads(value):
         else:
             pads['%s%d' % key] = role
     return pads, problems
+
+
+def _check_pedals(value):
+    if not isinstance(value, dict):
+        return None, ['pedals must map pedal names (P1-P3) to what they do']
+    pedals, problems = {}, []
+    for pedal, role in value.items():
+        key = str(pedal).strip().upper()
+        if key not in PEDAL_KEYS:
+            problems.append('pedal "%s" is not a pedal name P1-P3' % pedal)
+        elif role == 'section':
+            problems.append('pedal %s: a pedal can\'t launch a section' % key)
+        elif role not in PEDAL_ROLES:
+            problems.append('pedal %s: unknown role "%s"' % (key, role))
+        else:
+            pedals[key] = role
+    return pedals, problems
 
 
 def _check_knobs(value):
