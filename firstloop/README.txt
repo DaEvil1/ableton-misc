@@ -76,9 +76,11 @@ Loops (pads 16 and 14)
   put. They record until you press again; there are two ways to start one:
   - Loop (pad 16, middle pedal): recording starts on the next top of the
     first loop (the panel shows "waits for the top"), and the loop is a
-    whole number of first loops long. Pressed less than a beat after a top,
-    it starts at once, from that top. Pressing again while it waits
-    cancels it. The slot blinks in Live while it waits, from the last of
+    whole number of first loops long. Pressed just after a top, it waits
+    for the next one (starting at once missed what you'd played since the
+    top, and made the loop jump as it closed). Pressing again while it
+    waits cancels it, and the track stays armed: tap Loop twice to try
+    things out on a new layer track before recording it. The slot blinks in Live while it waits, from the last of
     Live's launch quantization lines (every 1, 2, 4 or 8 bars from the
     song's start) before the top: often the whole wait, at least its last
     bar. On an audio track Live itself starts the take on that line,
@@ -96,8 +98,17 @@ Loops (pads 16 and 14)
   instead and the bit after it is dropped. Either way the loop then plays
   in step with what it was recorded over: FirstLoop reads where Live really
   started recording and, if the loop is shorter than the recording, moves
-  it into step (checked in Live to within 1 ms). A relaunch (a section) starts a
-  loop from its start, on the launch quantization line.
+  it into step (checked in Live to within 1 ms).
+  Stop a loop and launch it again (a click in Live, or a section) and it
+  picks up where it would be had it never stopped, so you can strip the
+  loops back and build them up again: Live starts a clip from its start
+  marker on the launch quantization line, and FirstLoop moves that marker
+  while the clip blinks. A loop two or four loops long launched on a bar in
+  its second half plays its second half (checked in Live). Launched
+  unquantized, it is moved into step as it starts. After the transport
+  stops, the first loop you launch starts from its start and the others
+  follow it. FirstLoop knows this only for loops it recorded since Live
+  started; turn it off with "Relaunched loops play in step" in the panel.
   While it closes, the clip blinks in Live. A Loop (from the top) is ended
   by Live itself, exactly on the end of the loop. A Loop now ends off Live's
   bar lines, so FirstLoop ends it; on a MIDI track 80 ms past the end, so a

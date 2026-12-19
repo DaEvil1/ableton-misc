@@ -215,6 +215,8 @@
         <div class="range"><input type="number" id="seam_ms" min="0" max="250" step="10"> ms</div></div>
       <div class="field"><label>Move bar 1 to where the loop closes</label>
         <label class="switch"><input type="checkbox" id="align_grid"><span></span></label></div>
+      <div class="field"><label>Relaunched loops play in step<small>A loop started again picks up where it would be had it never stopped</small></label>
+        <label class="switch"><input type="checkbox" id="relaunch_in_step"><span></span></label></div>
       <div class="field"><label>New track for each layer<small>Copies the track when it is already looping</small></label>
         <label class="switch"><input type="checkbox" id="new_track_for_layers"><span></span></label></div>
       <div class="field"><label>Mark things in Live<small>&starf; on the tempo-setting clip, numbered layer tracks</small></label>
@@ -261,7 +263,7 @@ const KNOB_ROLES = [['tempo', 'Tempo'], ['volume', 'Volume'], ['send_a', 'Send A
 const KNOB_HELP = { tempo: 'Live’s tempo', volume: 'selected track', send_a: 'selected track', send_b: 'selected track',
                     pitch: 'loop on the selected track', macro: 'first rack on the selected track' };
 const NUMBER_FIELDS = ['bars', 'bpm_min', 'bpm_max', 'cancel_under_seconds', 'seam_ms'];
-const BOOL_FIELDS = ['align_grid', 'new_track_for_layers', 'name_in_live', 'open_panel_with_live'];
+const BOOL_FIELDS = ['align_grid', 'relaunch_in_step', 'new_track_for_layers', 'name_in_live', 'open_panel_with_live'];
 const SEG_FIELDS = ['trigger_type', 'knob_mode'];
 
 let server = null;      // last /api/state

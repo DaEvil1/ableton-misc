@@ -86,6 +86,7 @@ DEFAULTS = {
     'align_grid': True,         # move the bar grid so bar 1 = where you closed the loop
     'cancel_under_seconds': 1.0,  # a second press sooner than this cancels the take
     'seam_ms': 80,              # MIDI notes this close to a later loop's start or end join up as one on its start (0: off)
+    'relaunch_in_step': True,   # a loop launched again starts where it would be had it never stopped
     'new_track_for_layers': True,  # a loop on a track already playing one goes on a copy
     'name_in_live': True,       # mark the tempo-setting clip, number the layer tracks
     'open_panel_with_live': True,  # open panel.py's window when Live starts; it closes with Live
