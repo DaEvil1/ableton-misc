@@ -42,7 +42,7 @@ TURN_STATUS_GAP = 0.1      # seconds; a turning knob updates the status at most 
 AUDIO_END_MARGIN = 0.005   # seconds; the end warp marker stays this far inside the audio
 PEDAL_TICK_MS = 10         # how often the Stream Deck Pedal and a take's start/end are checked
 TEMPO_HOLD_SECS = 0.3      # how long the tempo is put back after switching Arrangement Record off and on
-GRACE_BEATS = 1.0          # a press this soon after a top (or the end of a bar or loop) counts as on it
+GRACE_BEATS = 1.0          # closing this soon after the end of a bar or loop ends it there
 IN_STEP_BEATS = 0.005      # a finished loop this close to where it was recorded is in step
 JUMP_WAIT_TICKS = 10       # after moving a loop into step, wait this long before checking it again
 PREROLL_SECS = 0.3         # a loop that waits for the top starts recording this long before it
@@ -51,6 +51,14 @@ ON_GRID_BEATS = 0.05       # a top or loop end this close to a bar line is on it
 # Live's launch quantization lines, coarsest first: a slot fired with one
 # blinks in Live until the line
 GRID = (('q_8_bars', 8), ('q_4_bars', 4), ('q_2_bars', 2), ('q_bar', 1))
+# Live.Song.Quantization in order (a clip's own launch quantization is this
+# index + 1, 0 being Global): the line spacing in bars or beats, None = none
+QUANTIZATIONS = (('q_no_q', None), ('q_8_bars', 'b8'), ('q_4_bars', 'b4'), ('q_2_bars', 'b2'),
+                 ('q_bar', 'b1'), ('q_half', 2.0), ('q_half_triplet', 4.0 / 3), ('q_quarter', 1.0),
+                 ('q_quarter_triplet', 2.0 / 3), ('q_eighth', 0.5), ('q_eighth_triplet', 1.0 / 3),
+                 ('q_sixtenth', 0.25), ('q_sixtenth_triplet', 1.0 / 6), ('q_thirtytwoth', 0.125))
+JUMP_BEATS = 0.5           # the song position moving this much more or less than it plays is a jump
+RELAUNCH_OFF_BEATS = 0.05  # a relaunched loop further than this out of step is moved into step
 
 
 def create_instance(c_instance):
@@ -68,6 +76,14 @@ class FirstLoop(ControlSurface):
         self._first = None     # (slot, clip) of the loop that set the tempo
         self._first_info = None  # its track name and bar count, for the panel
         self._held_tempo = None  # (BPM, until): put back after Arrangement Record goes off and on
+        # where each finished loop sits in time, so a relaunch starts in step:
+        # dicts of slot, clip and, once measured, ref (a beat on FirstLoop's
+        # own clock, song time + _shift), pos (where the clip played then),
+        # loop_start and length
+        self._phases = []
+        self._shift = 0.0       # FirstLoop's clock - song time
+        self._rebase = False    # the song position jumped or stopped: set _shift again
+        self._clock = None      # (wall time, song time) at the last tick, to see a jump
         self._message = ''
         self._polling = True
         self._poll_failed = False
@@ -233,6 +249,138 @@ class FirstLoop(ControlSurface):
             self._say('error: %s (details in Log.txt)' % e)
             self._take = None
             self._restore_settings()
+        try:
+            self._phase_tick()
+        except Exception:
+            self.log_message(traceback.format_exc())
+            self._phases = []       # forget them rather than fail every 10 ms
+
+    # ---------------------------------------------------- relaunch in step --
+    # Live starts a launched clip from its start marker on the launch
+    # quantization line, so a loop two or four loops long started again
+    # lines up only if that line happens to be where it began. FirstLoop
+    # notes where each loop sits in time once it is finished and in step,
+    # and when one blinks to start again, puts its start marker where the
+    # loop would be on that line had it never stopped.
+
+    def _remember(self, slot, first=False, delay=0.0):
+        if first:                   # a new first loop: a new tempo and bar 1
+            self._phases, self._shift, self._rebase = [], 0.0, False
+        clip = slot.clip
+        self._phases = [e for e in self._phases if e['slot'] != slot]
+        self._phases.append({'slot': slot, 'clip': clip, 'due': time.time() + delay})
+
+    def _phase_tick(self):
+        song = self.song()
+        now, wall, playing = song.current_song_time, time.time(), song.is_playing
+        if not playing:
+            self._rebase = True     # everything stops: the next launch sets the clock
+        elif self._clock is not None:
+            last_wall, last_now = self._clock
+            if abs(now - last_now - (wall - last_wall) * song.tempo / 60.0) > JUMP_BEATS:
+                self._rebase = True
+        self._clock = (wall, now) if playing else None
+        if not self._phases or not self._cfg['relaunch_in_step']:
+            return
+        take_slot = self._take['slot'] if self._take is not None else None
+        live = []
+        for e in self._phases:
+            try:
+                slot = e['slot']
+                if not (slot.has_clip and slot.clip == e['clip']):
+                    continue        # deleted, or another recording in its place
+                clip = slot.clip
+                if 'ref' in e and clip.loop_end - clip.loop_start != e['length']:
+                    continue        # its loop was changed: no longer what was measured
+                live.append(e)
+                if 'ref' not in e:
+                    if wall >= e['due'] and playing and clip.is_playing and slot != take_slot:
+                        e.update(ref=now + self._shift, pos=clip.playing_position,
+                                 loop_start=clip.loop_start, length=clip.loop_end - clip.loop_start,
+                                 was_playing=True)
+            except Exception:
+                continue            # gone with another set
+        self._phases = live
+        ready = [e for e in live if 'ref' in e and e['slot'] != take_slot]
+        if self._rebase and playing:
+            self._rebase_from_playing(ready, now)
+        for e in ready:
+            self._phase_one(e, now, playing)
+
+    def _want(self, e, beat):
+        # where the loop plays at song beat `beat`, had it never stopped
+        return e['loop_start'] + (e['pos'] - e['loop_start'] + beat + self._shift - e['ref']) % e['length']
+
+    def _rebase_from_playing(self, ready, now):
+        # the song position jumped: the longest loop still playing says
+        # where FirstLoop's clock is now
+        on = [e for e in ready if e['clip'].is_playing]
+        if not on:
+            return
+        e = max(on, key=lambda x: x['length'])
+        self._set_shift(e['ref'] - e['pos'] + e['clip'].playing_position - now, e['length'])
+
+    def _set_shift(self, shift, length):
+        # any whole number of the loop's length off is as good for that loop;
+        # the one nearest the old clock keeps the longer loops where they were
+        self._shift = shift + round((self._shift - shift) / length) * length
+        self._rebase = False
+
+    def _phase_one(self, e, now, playing):
+        slot, clip = e['slot'], e['clip']
+        if playing and _attr(slot, 'is_triggered', False):
+            if 'line' not in e:
+                e['line'] = self._launch_line(clip, now)
+            line = e['line']
+            if line is not None:
+                if self._rebase:
+                    # nothing playing to go by: this loop starts from its
+                    # start, and the others follow it
+                    self._set_shift(e['ref'] - e['pos'] + e['loop_start'] - line, e['length'])
+                want = self._want(e, line)
+                if abs(clip.start_marker - want) > 1e-6:
+                    clip.start_marker = want
+                    self.log_message('FirstLoop: "%s" starts again at clip beat %.3f on beat %.3f, in step'
+                                     % (_name(_attr(slot, 'canonical_parent', None)), want, line))
+        else:
+            e.pop('line', None)
+        on = playing and clip.is_playing
+        if on and not e.get('was_playing') and not _attr(slot, 'is_triggered', False):
+            # just started: unquantized, or Live started it off the line
+            if self._rebase:
+                self._rebase_from_playing([e], now)
+            off = self._want(e, now) - clip.playing_position
+            off = (off + e['length'] / 2.0) % e['length'] - e['length'] / 2.0
+            if abs(off) > RELAUNCH_OFF_BEATS:
+                clip.move_playing_pos(off)
+                self.log_message('FirstLoop: moved a relaunched loop %.3f beats into step' % off)
+        e['was_playing'] = on
+
+    def _launch_line(self, clip, now):
+        # the song beat Live starts a clip launched now on, or None if at once
+        song = self.song()
+        q = _attr(clip, 'launch_quantization', 0)
+        try:
+            q = int(q)
+        except (TypeError, ValueError):
+            q = 0
+        if q > 0:
+            i = q - 1
+        else:
+            g = song.clip_trigger_quantization
+            names = [n for n, _ in QUANTIZATIONS]
+            try:
+                i = int(g)
+            except (TypeError, ValueError):
+                i = names.index(str(g)) if str(g) in names else 0
+        if not 0 <= i < len(QUANTIZATIONS):
+            return None
+        size = QUANTIZATIONS[i][1]
+        if size is None:
+            return None
+        if isinstance(size, str):
+            size = int(size[1:]) * self._beats_per_bar()
+        return (math.floor(now / size + 1e-9) + 1) * size
 
     # ------------------------------------------------------------- tempo --
     def _hold_tempo(self):
@@ -730,8 +878,10 @@ class FirstLoop(ControlSurface):
 
     def _next_top(self):
         """(song beat, loop length in beats) of the first loop's next top;
-        a top passed less than GRACE_BEATS ago counts. None if the first
-        loop isn't playing."""
+        only a top this very tick counts as now. None if the first loop
+        isn't playing. A press just after a top waits for the next one:
+        starting at once would miss what was played since the top, and
+        the loop jumped about half a beat as it closed (seen in Live 12.4)."""
         if not self._first_exists():
             return None
         slot, clip = self._first
@@ -742,7 +892,7 @@ class FirstLoop(ControlSurface):
             return None
         now = self.song().current_song_time
         into = (clip.playing_position - clip.loop_start) % length
-        if into <= GRACE_BEATS:
+        if into <= self._tick_beats() * 0.5:
             return now - into, length
         return now + length - into, length
 
@@ -1059,6 +1209,7 @@ class FirstLoop(ControlSurface):
         self._last = (take['track'], take['slot'])
         self._last_mode = take['mode']
         self._restore_settings()
+        self._remember(take['slot'])
         what = ('%d x the loop' % take['units'] if take['mode'] == 'top'
                 else '%d bar%s' % (take['units'], 's' if take['units'] != 1 else ''))
         self._say('%s on "%s" - redo pad to record it again' % (what, take['track'].name))
@@ -1394,6 +1545,7 @@ class FirstLoop(ControlSurface):
                 self._scale_audio(clip, k, loop_beats)
             self._last = (take['track'], slot)
             self._first = (slot, clip)
+            self._remember(slot, first=True, delay=0.2)   # once Live plays it fitted
             self._first_info = {'track': _name(take['track']), 'bars': take['bars'],
                                 'tempo': round(song.tempo, 2)}
             if self._cfg['name_in_live']:

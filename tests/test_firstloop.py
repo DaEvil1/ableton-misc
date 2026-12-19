@@ -194,7 +194,8 @@ class Slot:
             self.clip.loop_end = self.clip.end_marker = now - self.t0
             self.clip.launched = (now, 0.0)
         else:
-            self.clip.playing = True
+            self.clip.playing = True        # a launch: from its start marker
+            self.clip.launched = (now, self.clip.start_marker)
         self.clip.song = self.song
 
     def stop(self):
@@ -532,6 +533,8 @@ def looping_first(tempo=125.0):
     # when FirstLoop fired it there), so its tops are on bar lines
     assert song.current_song_time % 4 == 0
     clip.launched = (song.current_song_time, 0.0)
+    fl._remember(drums.clip_slots[0], first=True)   # where it plays now, for relaunches
+    tick(fl)
     return song, fl, clip
 
 
@@ -611,12 +614,32 @@ def test_closing_just_after_a_top_ends_on_it():
     assert fl.msgs[-1].startswith('FirstLoop: 1 x the loop on "S61 - Keys"')
 
 
-def test_a_press_just_after_the_top_starts_at_once():
+def test_a_press_just_after_the_top_waits_for_the_next_one():
+    # starting at once missed what was played since the top, and the loop
+    # jumped about half a beat as it closed (seen in Live)
     song, fl, first = looping_first()
     keys = song.tracks[2]
-    song.current_song_time = top_in(first, song) + 0.4      # a little late
+    top = top_in(first, song)
+    song.current_song_time = top + 0.4      # a little late
+    msg = press(fl, song, 16, keys)
+    assert msg.startswith('FirstLoop: "S61 - Keys" records from the top of the loop, in')
+    slot = keys.clip_slots[0]
+    assert status(fl)['state'] == 'waiting' and not slot.has_clip and fl._take['top'] == top + 16
+    assert press(fl, song, 16) == 'FirstLoop: cancelled - it had not started yet'   # time to change your mind
+    assert keys.arm                         # still armed: play along to try things out
+    press(fl, song, 16, keys)
+    song.current_song_time = top + 16; tick(fl)
+    assert slot.clip.is_recording and slot.clip.t0 == top + 16
+
+
+def test_a_press_on_the_top_starts_at_once():
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    top = top_in(first, song)
+    song.current_song_time = top + 0.001    # within the tick
     press(fl, song, 16, keys)
     assert keys.clip_slots[0].clip.is_recording and status(fl)['state'] == 'recording'
+    assert fl._take['mode'] == 'top'
 
 
 def test_pressing_again_while_waiting_for_the_top_cancels():
@@ -1024,6 +1047,87 @@ def test_without_arrangement_record_the_jump_leaves_it_alone():
     drums = song.tracks[0]
     press(fl, song, 16, drums); play(song, 7.3); press(fl, song, 16)
     assert song.record_mode is False
+
+
+def layer_of_two():
+    """The first loop (16 beats) and a layer on the keys two loops long,
+    recorded from the top; the layer's slot and that top."""
+    song, fl, first = looping_first()
+    keys = song.tracks[2]
+    play(song, 1.5)
+    top = top_in(first, song)
+    press(fl, song, 16, keys)
+    song.current_song_time = top; tick(fl)
+    song.current_song_time = top + 20; press(fl, song, 16)
+    settle(fl, song)
+    tick(fl)
+    slot = keys.clip_slots[0]
+    assert (slot.clip.loop_start, slot.clip.loop_end) == (0.0, 32.0)
+    return song, fl, slot, top
+
+
+def as_recorded(clip, song, anchor, length):
+    # plays where it was recorded: its loop start on the anchor, whole loops on
+    want = clip.loop_start + (song.current_song_time - anchor) % length
+    return abs((clip.playing_position - want + length / 2) % length - length / 2) < 1e-6
+
+
+def test_a_loop_launched_again_starts_in_step():
+    song, fl, slot, top = layer_of_two()
+    clip = slot.clip
+    assert as_recorded(clip, song, top, 32.0)
+    slot.stop(); tick(fl)                   # stripped back...
+    song.current_song_time = top + 78.5; tick(fl)
+    slot.fire(); tick(fl)                   # ...and back in, on the bar at top + 80
+    assert slot.is_triggered and clip.start_marker == 16.0   # its second half, not its start
+    song.current_song_time = top + 80.5; tick(fl)
+    assert clip.is_playing and as_recorded(clip, song, top, 32.0)
+    assert not any('moved a relaunched' in m for m in fl.logs)    # started there: no jump
+    assert any('starts again at clip beat 16.000' in m for m in fl.logs)
+
+
+def test_after_the_transport_stops_the_first_loop_launched_leads():
+    song, fl, slot, top = layer_of_two()
+    first = song.tracks[0].clip_slots[0]
+    slot.stop(); first.stop()
+    song.is_playing = False; tick(fl)
+    song.current_song_time = 0.0; song.is_playing = True; tick(fl)     # Live plays from the start again
+    slot.fire(); tick(fl)                   # the layer first: from its start, on the bar at 4
+    assert slot.clip.start_marker == 0.0
+    song.current_song_time = 23.5; tick(fl)
+    assert as_recorded(slot.clip, song, 4.0, 32.0)
+    first.fire(); tick(fl)                  # the first loop joins it on the bar at 24
+    song.current_song_time = 24.5; tick(fl)
+    layer = slot.clip.playing_position      # 20.5: the layer's second time round the first loop
+    assert abs(first.clip.playing_position - layer % 16.0) < 1e-6
+    assert as_recorded(slot.clip, song, 4.0, 32.0)
+
+
+def test_an_unquantized_launch_is_moved_into_step():
+    song, fl, slot, top = layer_of_two()
+    slot.stop(); tick(fl)
+    song.current_song_time = top + 69.25; tick(fl)
+    song.clip_trigger_quantization = 'q_no_q'
+    slot.fire(); tick(fl)                   # Live starts it at once, from its start marker
+    assert as_recorded(slot.clip, song, top, 32.0)
+    assert any('moved a relaunched loop' in m for m in fl.logs)
+
+
+def test_relaunch_in_step_can_be_turned_off():
+    song, fl, slot, top = layer_of_two()
+    fl._cfg['relaunch_in_step'] = False
+    slot.stop(); tick(fl)
+    song.current_song_time = top + 78.5; tick(fl)
+    slot.fire(); tick(fl)
+    song.current_song_time = top + 80.5; tick(fl)
+    assert slot.clip.start_marker == 0.0 and not as_recorded(slot.clip, song, top, 32.0)
+
+
+def test_a_deleted_loop_is_forgotten():
+    song, fl, slot, top = layer_of_two()
+    assert len(fl._phases) == 2             # the first loop and the layer
+    slot.delete_clip(); tick(fl)
+    assert [e['slot'] for e in fl._phases] == [song.tracks[0].clip_slots[0]]
 
 
 def test_redo_deletes_a_take_while_it_records():

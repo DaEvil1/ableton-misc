@@ -13,6 +13,7 @@ input is recorded; silence is fine for checking timing and warp markers.
 """
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -394,6 +395,75 @@ def case_now_blink(p, track):
     return case
 
 
+def as_recorded(p, case, name, anchor, length, what):
+    # plays where it was recorded: its loop start on the anchor, whole loops on
+    st = p.r('state')
+    clip = clip_on(st, name)
+    if not case.check(clip is not None and clip['is_playing'], '%s: playing' % what):
+        return False
+    want = clip['loop_start'] + (st['song_time'] - anchor) % length
+    off = (clip['playing_position'] - want + length / 2) % length - length / 2
+    return case.check(abs(off) < 0.05, '%s (off by %.3f beats, start marker %.3f)' % (what, off, clip['start_marker']))
+
+
+def relaunch(p, case, name, anchor, length, into, what):
+    """Stop a loop, then launch it again (1-bar quantization) once it would
+    be `into` beats into its loop, so Live's bar line falls there and not on
+    its start; check it plays where it was recorded."""
+    slot = clip_on(p.r('state'), name)['slot']
+    p.r('fire', track=name, slot=-1)
+    wait_for(p, '"%s" to stop' % name, lambda st: not clip_on(st, name)['is_playing'], secs=4.0)
+    while True:
+        t = p.r('state')['song_time']
+        at = (t - anchor) % length
+        if into - 3.5 < at < into - 0.5:
+            break
+        time.sleep(0.05)
+    line = math.floor(t / 4.0 + 1e-9) * 4.0 + 4.0
+    p.r('fire', track=name, slot=slot)
+    wait_for(p, '"%s" to start' % name, lambda st: clip_on(st, name)['is_playing'], secs=4.0)
+    time.sleep(0.3)
+    case.notes.append('launched on beat %.1f, %.1f beats into its loop' % (line, (line - anchor) % length))
+    return as_recorded(p, case, name, anchor, length, what)
+
+
+def case_relaunch(p, track):
+    case = Case('relaunch: a loop stopped and launched again plays in step, not from its start')
+    first_loop(p, track, Case('(first loop)'), 120.0)
+    time.sleep(2.0)
+    p.r('select', track=track)
+    p.r('press', pad='A16')
+    layer = p.r('state')['selected_track']
+    wait_for(p, 'the layer to start on the top', lambda st: recording(st, layer), secs=9.0)
+    top = p('state')['firstloop']['take']['top']
+    press_at(p, 'A16', top + 20.0)          # two loops long
+    end = time.time() + 20.0
+    while p('state')['firstloop']['take'] is not None:
+        if time.time() > end:
+            raise RuntimeError('waited 20 s for the layer to be done')
+        time.sleep(0.2)
+    time.sleep(0.5)
+    as_recorded(p, case, layer, top, 32.0, 'the layer is in step as recorded')
+    p.r('quantization', name='q_bar')
+    relaunch(p, case, layer, top, 32.0, 16.0, 'the 2-loop layer, launched on its second half, plays it')
+    relaunch(p, case, layer, top, 32.0, 8.0, 'launched again on bar 3 of its first half, plays from there')
+    relaunch(p, case, track, top, 16.0, 8.0, 'the first loop, launched on its bar 3, plays from there')
+    time.sleep(1.0)
+    as_recorded(p, case, layer, top, 32.0, 'the layer is still in step')
+    # unquantized: Live starts it at once from its start marker; FirstLoop moves it into step
+    p.r('fire', track=layer, slot=-1)
+    wait_for(p, 'the layer to stop', lambda st: not clip_on(st, layer)['is_playing'], secs=4.0)
+    time.sleep(1.3)
+    p.r('quantization', name='q_no_q')
+    try:
+        p.r('fire', track=layer, slot=clip_on(p.r('state'), layer)['slot'])
+        time.sleep(0.4)
+        as_recorded(p, case, layer, top, 32.0, 'an unquantized launch is moved into step')
+    finally:
+        p.r('quantization', name='q_bar')
+    return case
+
+
 MIDI_TRACK = ['S61 - Keys']
 
 
@@ -453,7 +523,8 @@ def case_seam(p, track):
 
 CASES = {'slower': case_slower, 'faster': case_faster, 'cancel': case_cancel, 'redo': case_redo,
          'delete': case_delete_noticed, 'delete_quick': case_delete_quick, 'layer': case_layer, 'top': case_top, 'wait_cancel': case_wait_cancel,
-         'knobs': case_knobs, 'now_blink': case_now_blink, 'seam': case_seam, 'top_midi': case_top_midi}
+         'knobs': case_knobs, 'now_blink': case_now_blink, 'seam': case_seam, 'top_midi': case_top_midi,
+         'relaunch': case_relaunch}
 
 
 def main():
