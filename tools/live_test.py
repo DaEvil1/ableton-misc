@@ -467,11 +467,19 @@ def case_relaunch(p, track):
 MIDI_TRACK = ['S61 - Keys']
 
 
+def midi_rig(p):
+    # MIDI tracks of the test's own: they can be armed whatever is plugged in
+    p.r('midi_rig')
+    time.sleep(0.5)
+    p.r('midi_wire')
+    return 'Rig take'
+
+
 def case_top_midi(p, track):
-    case = Case('loop on MIDI: starts 0.3 s before the top, Live ends it on the loop, in step at once')
+    case = Case('loop on MIDI: starts on the beat before the top, Live ends it on the loop, in step at once')
     first_loop(p, track, Case('(first loop on audio)'), 120.0)
-    time.sleep(2.0)
-    midi = MIDI_TRACK[0]
+    midi = midi_rig(p)
+    time.sleep(1.5)
     p.r('select', track=midi)
     m = p.r('press', pad='A16')
     case.check('records from the top' in m, 'waits for the top (%r)' % m)
@@ -479,11 +487,8 @@ def case_top_midi(p, track):
     wait_for(p, 'the take to start', lambda st: recording(st, midi), secs=9.0)
     take = p('state')['firstloop']['take']
     top = take['top']
-    pre = 0.3 * p.r('state')['tempo'] / 60.0
-    case.check(not take['live_starts'] and top - take['start_beat'] > pre * 0.5,
-               'FirstLoop fired it before the top (%.3f beats)' % (top - take['start_beat']))
     begin = audio_start(p, midi)
-    case.notes.append('Live started recording %.3f beats before the top' % (top - begin))
+    case.check(abs(top - 1 - begin) < 0.005, 'Live started recording %.3f beats before the top' % (top - begin))
     case.check(not triggered(p.r('state'), midi), 'the early fire replaced the blinking launch')
     while p.r('state')['song_time'] < top + 1.0:
         time.sleep(0.05)
@@ -499,12 +504,108 @@ def case_top_midi(p, track):
                       % (clip['loop_start'], clip['loop_end'], top + 16 - begin))
     time.sleep(0.3)
     clip = clip_on(p.r('state'), midi)
-    case.check((round(clip['loop_start'], 6), round(clip['loop_end'], 6)) == (0.0, 16.0)
-               and clip['start_marker'] < 0.01, 'loop 0-16 from its start (%r)' % {
+    case.check([round(clip[k], 6) for k in ('loop_start', 'loop_end', 'start_marker')] == [1.0, 17.0, 1.0],
+               'loop 1-17 from its start (%r)' % {
                    k: clip[k] for k in ('loop_start', 'loop_end', 'start_marker')})
     check_in_step(p, case, midi, top, 16.0, 'in step at once, as it ends (no jump)')
     time.sleep(8.5)
     check_in_step(p, case, midi, top, 16.0, 'still in step a loop later')
+    return case
+
+
+def heard_close(p, track, case, late):
+    """Play a take into a MIDI track and check what Live plays as it closes:
+    the loop at once and in step, and nothing else (no hits from before the
+    top, which came back at the end of the loop)."""
+    first_loop(p, track, Case('(first loop on audio)'), 120.0)
+    p.r('select', track=midi_rig(p))
+    st = p.r('state')
+    first = clip_on(st, track)
+    top = round(st['song_time'] + 16 - first['playing_position'])
+    if top - st['song_time'] < 8:
+        top += 16
+        while p.r('time') < top - 15:
+            time.sleep(0.1)
+    begin = math.floor(p.r('time') / 4 + 1) * 4         # the bar line the rig's clips start on
+    if begin - p.r('time') < 0.5:
+        time.sleep(0.5)
+        begin += 4
+    # tapped along before the top, then a take: some hits a little early on
+    # the top, one held, the last a little early on the next top
+    played = [(40, -1.5, .1), (41, -.55, .1), (42, -.3, .1), (36, -.05, .1), (38, -.1, 3), (43, 1, .1),
+              (44, 6, 2.5), (45, 12, .1), (46, 15.6, .1), (36, 15.97, .02)]
+    want = [(36, 0), (38, 0), (43, 1), (44, 6), (45, 12), (46, 15.6)]
+    p.r('midi_clip', track='Rig play', slot=0, length=top - begin + 40,
+        notes=[[q, top - begin + t, d, 100] for q, t, d in played])
+    p.r('quantization', name='q_bar')
+    p.r('fire', track='Rig play', slot=0)
+    p.r('fire', track='Rig heard', slot=0)
+    m = p.r('press', pad='A16')
+    case.check('records from the top' in m, 'waits for the top (%r)' % m)
+    m = press_at(p, 'A16', top + (16.1 if late else 8.0))
+    case.check('closing' in m, 'closes (%r)' % m)
+    end = p('state')['firstloop']['take']['stop_at'] - top - 16
+    while p.r('time') < top + 40:
+        time.sleep(0.1)
+    now = p.r('notes', track='Rig heard', slot=0)
+    off = now['song_time'] - now['position'] - top - 16
+    heard = [(n[1], n[0] + off) for n in now['notes'] if n[0] + off > -0.01]
+    due = [(q, t + k) for k in (0, 16) for q, t in want if end <= t + k < 22]
+    missed = [d for d in due if not any(d[0] == q and abs(d[1] - t) < 0.02 for q, t in heard)]
+    extra = [(q, round(t, 3)) for q, t in heard if t < 22 and
+             not any(d[0] == q and abs(d[1] - t) < 0.02 for d in due)]
+    # a note held when a late close ends goes on from there
+    extra = [(q, t) for q, t in extra if not (late and q == 38 and abs(t - end) < 0.02)]
+    case.notes.append('it ended %.2f beats after the end of the loop' % end)
+    case.check(not missed, 'every hit of the loop is heard from there on (missed %r)' % missed)
+    case.check(not extra, 'and nothing else (extra %r)' % extra)
+    clip = clip_on(p.r('state'), 'Rig take')
+    case.check([round(clip[k], 4) for k in ('loop_start', 'loop_end', 'start_marker')] == [1.0, 17.0, 1.0],
+               "the loop and its start marker are on the clip's grid (%r)"
+               % [clip[k] for k in ('loop_start', 'loop_end', 'start_marker')])
+    return case
+
+
+def case_heard(p, track):
+    return heard_close(p, track, Case('MIDI loop closed in time: Live plays just the loop, from its first hit'), False)
+
+
+def case_heard_late(p, track):
+    return heard_close(p, track, Case('MIDI loop closed late: Live plays just the loop, in step'), True)
+
+
+def case_heard_now(p, track):
+    # a steady pattern of 1/16s, a bar long, played until just after the
+    # close: the loop goes on with it, every hit in its place
+    case = Case('MIDI loop now: Live plays on in step as it closes, no hit missing or extra')
+    first_loop(p, track, Case('(first loop on audio)'), 120.0)
+    p.r('select', track=midi_rig(p))
+    begin = math.floor(p.r('time') / 4 + 1) * 4
+    if begin - p.r('time') < 1.5:
+        begin += 4
+        while p.r('time') < begin - 3:
+            time.sleep(0.05)
+    notes = [[60 + i % 16, i * 0.25 + 0.05, 0.1, 100] for i in range(16 * 4)]
+    p.r('midi_clip', track='Rig play', slot=0, length=17, notes=[n for n in notes if n[1] < 15.3])
+    p.r('quantization', name='q_bar')
+    p.r('fire', track='Rig play', slot=0)
+    p.r('fire', track='Rig heard', slot=0)
+    press_at(p, 'A14', begin + 5.3)
+    start = p('state')['firstloop']['take']['start_beat']
+    m = press_at(p, 'A14', start + 6.0)
+    case.check('at the end of the bar' in m, 'closes at the end of the bar (%r)' % m)
+    end = p('state')['firstloop']['take']['stop_at']
+    while p.r('time') < end + 20:
+        time.sleep(0.1)
+    now = p.r('notes', track='Rig heard', slot=0)
+    off = now['song_time'] - now['position'] - begin
+    heard = [(n[1], n[0] + off) for n in now['notes'] if n[0] + off >= end - begin]
+    due = [(60 + i % 16, i * 0.25 + 0.05) for i in range(16 * 20) if end - begin <= i * 0.25 + 0.05 < end - begin + 17]
+    missed = [d for d in due if not any(d[0] == q and abs(d[1] - t) < 0.02 for q, t in heard)]
+    extra = [(q, round(t, 3)) for q, t in heard if t < end - begin + 17 and
+             not any(d[0] == q and abs(d[1] - t) < 0.02 for d in due)]
+    case.check(not missed, 'every hit of the loop is heard from there on (missed %r)' % missed)
+    case.check(not extra, 'and nothing else (extra %r)' % extra)
     return case
 
 
@@ -515,15 +616,16 @@ def case_seam(p, track):
               notes=[[kick, 0.02, 0.1, 90], [hat, 0.03, 0.1, 80], [snare, 8.0, 0.1, 100],
                      [kick, 15.95, 0.1, 110], [hat, 16.08, 0.1, 70]])
     notes = [(n[0], n[1], n[3]) for n in got['notes']]
-    case.check(got['joined'] == 4, '4 notes joined (%r)' % got['joined'])
-    case.check(sorted(notes) == [(kick, 0.0, 110), (snare, 8.0, 100), (hat, 0.03, 80)],
-               'one kick on the start, as loud as the loudest; one hat where it was hit (%r)' % notes)
+    case.check(got['joined'] == 3, '3 notes changed (%r)' % got['joined'])
+    case.check(sorted(notes) == [(kick, 0.02, 110), (snare, 8.0, 100), (hat, 0.03, 80)],
+               'one kick and one hat, where they were hit, the kick as loud as the louder (%r)' % notes)
     return case
 
 
 CASES = {'slower': case_slower, 'faster': case_faster, 'cancel': case_cancel, 'redo': case_redo,
          'delete': case_delete_noticed, 'delete_quick': case_delete_quick, 'layer': case_layer, 'top': case_top, 'wait_cancel': case_wait_cancel,
          'knobs': case_knobs, 'now_blink': case_now_blink, 'seam': case_seam, 'top_midi': case_top_midi,
+         'heard': case_heard, 'heard_late': case_heard_late, 'heard_now': case_heard_now,
          'relaunch': case_relaunch}
 
 
