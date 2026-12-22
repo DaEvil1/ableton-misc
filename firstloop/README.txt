@@ -84,10 +84,11 @@ Loops (pads 16 and 14)
     Live's launch quantization lines (every 1, 2, 4 or 8 bars from the
     song's start) before the top: often the whole wait, at least its last
     bar. On an audio track Live itself starts the take on that line,
-    exactly on the top. On a MIDI track recording starts 0.3 s before the
-    top, so a hit on the top (or a little early) is in the take; the loop
-    still starts on the top. Either way it plays in step the moment it
-    closes (checked in Live), with no jump.
+    exactly on the top. On a MIDI track Live starts recording on the beat
+    before the top (a half or a quarter beat if you press later than that),
+    so a hit on the top (or a little early) is in the take; the loop still
+    starts on the top, on the clip's own grid. Either way it plays in step
+    the moment it closes, from its first hit (checked in Live).
   - Loop now (pad 14, left pedal): recording starts at the press, and the
     loop is a whole number of bars long, counted from the press.
     Live starts recording about 35 ms after the press; on a playing track
@@ -110,17 +111,23 @@ Loops (pads 16 and 14)
   follow it. FirstLoop knows this only for loops it recorded since Live
   started; turn it off with "Relaunched loops play in step" in the panel.
   While it closes, the clip blinks in Live. A Loop (from the top) is ended
-  by Live itself, exactly on the end of the loop. A Loop now ends off Live's
-  bar lines, so FirstLoop ends it; on a MIDI track 80 ms past the end, so a
-  hit on the end that's a little late is in the take.
+  by Live itself, exactly on the end of the loop. A Loop now, or a MIDI loop
+  you close late, ends off Live's bar lines: on a MIDI track Live ends it on
+  the next 1/16 line (a Loop now at least 80 ms past the end, so a hit on
+  the end that's a little late is in the take). It then plays on in step,
+  but what the loop has before that line is first heard the next time
+  round, so close before the end of the loop rather than after it.
+  The clip's start marker may stay a little after the loop's start then,
+  until the clip stops or has nothing to play for a moment.
   The ends of a later MIDI loop join up: a hit at its start and the same
-  drum (or note) at its end are one hit, a loop apart. Every note within
-  80 ms of the start or the end (either side) becomes one note per pitch,
-  on the start (or a little after it, if that's where you hit it), as loud
-  as the loudest. So nothing at the ends goes missing or plays twice. The
-  panel's "Join MIDI notes at a loop's ends" sets the 80 ms; 0 turns it
-  off. Keep it under a 16th note (about 110 ms at 135 BPM), or a 16th just
-  before the end would be pulled onto the start.
+  drum (or note) at its end are one hit, a loop apart. A hit up to 80 ms
+  before the start moves onto it; other hits stay where you played them. If
+  the same drum is hit again at the end (up to 40 ms before it, or just
+  past it), that one goes, and the one on the start is as loud as the
+  louder. Flams and pickups stay. The panel's "Join MIDI notes at a loop's
+  ends" sets the 80 ms (the 40 is half of it); 0 turns it off. Keep it
+  under a 16th note (about 110 ms at 135 BPM), or a 16th just before the
+  start would be pulled onto it.
   Live's launch quantization is off while FirstLoop starts and ends a take
   (FirstLoop times them itself, or sets a line for a moment to make Live
   blink) and back as it was afterwards; MIDI record quantization is left as

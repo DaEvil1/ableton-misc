@@ -58,6 +58,19 @@ class Clip:
         self.launched = None                # (song beat, clip beat) it last played from
 
     @property
+    def start_marker(self):
+        return self._start_marker
+
+    @start_marker.setter
+    def start_marker(self, beat):
+        # moving the start marker of a clip that plays moves what it plays
+        # as far (seen in Live 12.4)
+        if getattr(self, 'launched', None) and self.is_midi_clip and self.is_playing:
+            at, pos = self.launched
+            self.launched = (at, pos + beat - self._start_marker)
+        self._start_marker = beat
+
+    @property
     def is_playing(self):
         return self.playing and not self.is_recording
 
@@ -72,11 +85,14 @@ class Clip:
         at, pos = self.launched
         return self.loop_start + (pos - self.loop_start + now - at) % length
 
-    def get_notes_extended(self, *a):
-        return list(self.notes)
+    def get_notes_extended(self, pitch, pitches, at, span):
+        # copies, as Live's are: a change counts once it's applied
+        return [copy.copy(n) for n in self.notes
+                if pitch <= n.pitch < pitch + pitches and at <= n.start_time < at + span]
 
     def apply_note_modifications(self, notes):
-        self.notes = notes
+        changed = dict((n.note_id, n) for n in notes)
+        self.notes = [changed.get(n.note_id, n) for n in self.notes]
 
     def remove_notes_by_id(self, ids):
         self.notes = [n for n in self.notes if n.note_id not in ids]
@@ -140,7 +156,8 @@ class AudioClip(Clip):
                 return s1 + (beat - b1) * (s2 - s1) / (b2 - b1)
 
 
-QUANT_BARS = {'q_bar': 1, 'q_2_bars': 2, 'q_4_bars': 4, 'q_8_bars': 8}
+QUANT_BEATS = {'q_bar': 4.0, 'q_2_bars': 8.0, 'q_4_bars': 16.0, 'q_8_bars': 32.0,
+               'q_quarter': 1.0, 'q_eight': 0.5, 'q_sixtenth': 0.25}
 
 
 class Slot:
@@ -172,8 +189,8 @@ class Slot:
 
     def fire(self):
         q = self.song.clip_trigger_quantization
-        if q in QUANT_BARS:
-            size = QUANT_BARS[q] * 4.0
+        if q in QUANT_BEATS:
+            size = QUANT_BEATS[q]
             self.pending = (int(self.song.current_song_time / size + 1e-9) + 1) * size
             self.quantized.append((q, self.pending))
             return
@@ -189,10 +206,10 @@ class Slot:
             self.t0 = self.clip.t0 = now
             self.song.is_playing = True
         elif self.clip.is_recording:
-            # the recording ends and the clip loops on from its start, in
-            # step with where it was recorded
+            # the recording ends and the clip loops on from its loop's
+            # start (seen in Live 12.4), wherever it was recorded
             self.clip.loop_end = self.clip.end_marker = now - self.t0
-            self.clip.launched = (now, 0.0)
+            self.clip.launched = (now, self.clip.loop_start)
         else:
             self.clip.playing = True        # a launch: from its start marker
             self.clip.launched = (now, self.clip.start_marker)
@@ -352,7 +369,12 @@ def settle(fl, song):
     # play on to where a closing take ends, then let Live finish recording
     take = fl._take
     if take is not None and 'end_at' in take and 'closed_at' not in take:
-        song.current_song_time = max(song.current_song_time, take['end_at'])
+        ends = take['end_at'] if 'line' not in take else take['line']
+        while song.current_song_time < ends - 0.02:     # Live's timer: every 10 ms
+            left = ends - song.current_song_time
+            song.current_song_time += 0.02 if left < 1.5 else left - 1.0
+            tick(fl)
+        song.current_song_time = max(song.current_song_time, ends)
         tick(fl)
     for t in song.tracks:
         for s in t.clip_slots:
@@ -860,15 +882,16 @@ def test_two_drums_at_both_ends_become_one_hit_each_on_the_start():
     clip = Clip()
     clip.notes = [Note(0.02, .1, KICK, 90), Note(0.03, .1, HAT, 80), Note(8.0, .1, SNARE),
                   Note(15.95, .1, KICK, 110), Note(16.08, .1, HAT, 70)]
-    assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 4
-    assert notes_of(clip) == [(0.0, KICK, 110), (0.03, HAT, 80), (8.0, SNARE, 100)]
+    assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 3
+    # where they were hit, as loud as the louder
+    assert notes_of(clip) == [(0.02, KICK, 110), (0.03, HAT, 80), (8.0, SNARE, 100)]
 
 
 def test_seam_hits_before_the_start_or_after_the_end_still_play():
     clip = Clip()
-    clip.notes = [Note(0.5, .1, KICK), Note(16.6, .1, HAT)]     # loop 0.6-16.6
+    clip.notes = [Note(0.5, .1, KICK), Note(16.65, .1, HAT)]    # loop 0.6-16.6
     assert FL._join_seam(clip, 0.6, 16.0, 0.16) == 2
-    assert notes_of(clip) == [(0.6, KICK, 100), (0.6, HAT, 100)]
+    assert notes_of(clip) == [(0.6, KICK, 100), (0.65, HAT, 100)]
 
 
 def test_seam_leaves_notes_away_from_the_ends_alone():
@@ -876,6 +899,35 @@ def test_seam_leaves_notes_away_from_the_ends_alone():
     clip.notes = [Note(0.0, .1, KICK), Note(0.25, .1, KICK), Note(15.75, .1, HAT), Note(12.0, .1, SNARE)]
     assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 0
     assert notes_of(clip) == [(0.0, KICK, 100), (0.25, KICK, 100), (12.0, SNARE, 100), (15.75, HAT, 100)]
+
+
+def test_seam_keeps_flams_and_pickups():
+    clip = Clip()                           # loop 1-17: recorded from a beat before the top
+    clip.notes = [Note(1.0, .1, SNARE, 110), Note(1.07, .1, SNARE, 60),     # a drag on the start
+                  Note(16.87, .1, SNARE, 50),                               # a pickup, 65 ms before the end
+                  Note(16.98, .1, HAT, 70)]                                 # no hat on the start
+    before = notes_of(clip)
+    assert FL._join_seam(clip, 1.0, 16.0, 0.16) == 0 and notes_of(clip) == before
+
+
+def test_a_hit_cut_off_by_the_start_of_the_take_plays_where_it_was_hit():
+    # Loop now pressed 28 ms after a hit that still sounds: Live records it
+    # from the press; the same hit a loop later is in the right place
+    clip = Clip()
+    clip.notes = [Note(0.0, .04, HAT), Note(4.0, .1, HAT), Note(15.943, .1, HAT)]
+    assert FL._join_seam(clip, 0.0, 16.0, 0.16) == 1
+    assert notes_of(clip) == [(4.0, HAT, 100), (15.943, HAT, 100)]
+
+
+def test_a_flam_into_the_start_goes_before_the_end():
+    clip = Clip()
+    clip.notes = [Note(0.94, .05, SNARE, 50), Note(1.0, .1, SNARE, 110)]    # loop 1-17
+    FL._join_seam(clip, 1.0, 16.0, 0.16)
+    assert notes_of(clip) == [(1.0, SNARE, 110), (16.94, SNARE, 50)]
+    # both a little early: the later one is the hit on the start
+    clip.notes = [Note(0.9, .05, SNARE, 50), Note(0.97, .1, SNARE, 110)]
+    FL._join_seam(clip, 1.0, 16.0, 0.16)
+    assert notes_of(clip) == [(1.0, SNARE, 110), (16.9, SNARE, 50)]
 
 
 def midi(track):
@@ -890,53 +942,183 @@ def test_loop_now_on_midi_records_a_moment_past_the_end_and_joins_the_ends():
     press(fl, song, 14, keys)               # the left pedal: records from here
     slot = keys.clip_slots[0]
     start = song.current_song_time
+    assert start % 1 == 0
     song.current_song_time = start + 14
     msg = press(fl, song, 16)
     assert 'at the end of the bar' in msg
     take = fl._take
-    tail = 0.08 * 120 / 60                  # 80 ms at 120 BPM
-    assert take['end_at'] == start + 16 and abs(take['stop_at'] - start - 16 - tail) < 1e-9
-    # blinks on a line Live never reaches: FirstLoop ends it first
-    assert slot.is_triggered and slot.quantized[-1][1] > take['stop_at'] + 0.5
+    # 80 ms past the end, then on to the next 1/16 line: Live ends it there
+    assert take['end_at'] == start + 16 and take['line'] == take['stop_at'] == start + 16.25
+    assert slot.is_triggered and slot.quantized[-1][1] > take['stop_at'] + 0.5     # blinks meanwhile
     # what was played: the kick a little early at the end, the hat a little
-    # late (past the end); neither got in at the start (Live starts late)
+    # late (past the end)
     slot.clip.notes = [Note(8.0, .1, SNARE), Note(15.95, .1, KICK, 110), Note(16.06, .1, HAT)]
-    song.current_song_time = start + 16.01; tick(fl)
-    assert slot.clip.is_recording           # on past the end ...
-    song.current_song_time = start + 16 + tail; tick(fl)
-    assert not slot.is_triggered            # ... and ended by FirstLoop, not on Live's line
-    assert abs(slot.clip.loop_end - 16 - tail) < 1e-9
+    song.current_song_time = start + 16.1; tick(fl)
+    assert slot.quantized[-1] == ('q_sixtenth', start + 16.25) and slot.clip.is_recording
+    assert slot.clip.loop_start == 0.25     # Live will play on from here, in step
+    song.current_song_time = start + 16.25
+    slot.clip.is_recording = False
+    assert in_place(slot.clip, song, start, 16.0)       # before FirstLoop has done anything
     settle(fl, song)
     clip = slot.clip
-    assert (clip.loop_start, clip.loop_end) == (0.0, 16.0)
-    assert loop_notes(clip) == [(0.0, KICK, 110), (0.06, HAT, 100), (8.0, SNARE, 100)]
-    # it ended a moment past the end, where Live plays the clip's beat 0
-    # from: the notes went round so it plays in step from there, no jump
-    assert abs(clip.start_marker - (16.0 - tail)) < 1e-9
+    assert (clip.loop_start, clip.loop_end, clip.start_marker) == (0.0, 16.0, 0.0)
+    assert notes_of(clip) == [(0.06, HAT, 100), (8.0, SNARE, 100), (15.95, KICK, 110)]
     assert in_step(clip, song, start, 16.0) and not any('moved' in m for m in fl.logs)
 
 
-def test_loop_from_the_top_on_midi_catches_a_hit_just_before_the_top():
+def in_place(clip, song, origin, length):
+    # plays what was recorded a whole number of loops ago (clip beat 0 at origin)
+    off = (clip.playing_position - (song.current_song_time - origin) + length / 2) % length - length / 2
+    return abs(off) < 1e-6
+
+
+def midi_take():
+    """A Loop (from the top) on MIDI, waiting: song, fl, slot, top."""
     song, fl, first = looping_first()
     keys = midi(song.tracks[2])
     play(song, 1.5)
     top = top_in(first, song)
     press(fl, song, 16, keys)
-    pre = 0.3 * 120 / 60
-    song.current_song_time = top - pre; tick(fl)
-    slot = keys.clip_slots[0]
-    assert slot.clip.is_recording
+    return song, fl, keys.clip_slots[0], top
+
+
+def start_take(song, fl, slot, top):
+    song.current_song_time = top - 1.5; tick(fl)
+    assert slot.quantized[-1] == ('q_quarter', top - 1) and not slot.has_clip
+    song.current_song_time = top - 1; tick(fl)
+    assert slot.clip.is_recording and slot.clip.t0 == top - 1
+    slot.clip.notes = []
+
+
+def test_loop_from_the_top_on_midi_plays_on_cleanly():
+    song, fl, slot, top = midi_take()
+    start_take(song, fl, slot, top)         # on the beat before the top
+    clip = slot.clip
+    # tapped along before the top, then kick and hat a little early on it
+    clip.notes = [Note(0.4, .1, SNARE), Note(0.95, .1, KICK, 90), Note(0.9, .1, HAT)]
+    for _ in range(30):
+        song.current_song_time = max(top, song.current_song_time) + 0.02; tick(fl)
+    # on the start while it still records, so Live plays them as it closes
+    assert notes_of(clip) == [(0.4, SNARE, 100), (1.0, KICK, 90), (1.0, HAT, 100)]
+    assert clip.loop_start == 0             # not yet: Live would lengthen a held note
     song.current_song_time = top + 4
     press(fl, song, 16)                     # closes on the end of the loop, top + 16
-    assert fl._take['stop_at'] == top + 16  # Live ends it exactly there: no tail
-    # kick and hat a little early at the top, and the kick early at the end
-    slot.clip.notes = [Note(pre - 0.05, .1, KICK, 90), Note(pre - 0.1, .1, HAT),
-                       Note(pre + 16 - 0.04, .1, KICK, 120)]
+    assert fl._take['stop_at'] == top + 16 and 'line' not in fl._take
+    clip.notes.append(Note(16.96, .1, KICK, 120))
+    song.current_song_time = top + 15.9; tick(fl)
+    assert clip.is_recording and clip.loop_start == clip.start_marker == 1.0
+    song.current_song_time = top + 16
+    slot.clip.is_recording = False          # Live ends it on its line
+    assert clip.playing_position == 1.0     # on the loop's start, not before the top
+    settle(fl, song)
+    assert (clip.loop_start, clip.loop_end, clip.start_marker) == (1.0, 17.0, 1.0)
+    assert notes_of(clip) == [(1.0, KICK, 120), (1.0, HAT, 100)]
+    assert in_step(clip, song, top, 16.0) and not any('moved' in m for m in fl.logs)
+
+
+def late_close(notes, late=0.0):
+    song, fl, slot, top = midi_take()
+    start_take(song, fl, slot, top)
+    slot.clip.notes = notes
+    for _ in range(20):
+        song.current_song_time = max(top, song.current_song_time) + 0.02; tick(fl)
+    song.current_song_time = top + 16 + late
+    press(fl, song, 16)
+    return song, fl, slot, top
+
+
+def test_a_late_close_on_midi_plays_on_in_step():
+    song, fl, slot, top = late_close([Note(1.0, .1, KICK), Note(5.0, .1, SNARE), Note(17.3, .1, SNARE)])
+    clip = slot.clip
+    # Live needs 0.25 s (0.5 beats) to take up the loop start: the next line after that
+    assert fl._take['line'] == top + 16.5
+    tick(fl)
+    assert clip.loop_start == 1.5
+    song.current_song_time = top + 16.27; tick(fl)
+    assert slot.quantized[-1] == ('q_sixtenth', top + 16.5)
+    song.current_song_time = top + 16.5
+    clip.is_recording = False
+    assert in_place(clip, song, top - 1, 16.0)
+    settle(fl, song)
+    # the loop's start stays on the clip's grid, however late the close
+    assert (clip.loop_start, clip.loop_end) == (1.0, 17.0)
+    assert notes_of(clip) == [(1.0, KICK, 100), (5.0, SNARE, 100)]
+    assert in_place(clip, song, top - 1, 16.0) and not any('moved' in m for m in fl.logs)
+    # the start marker follows once nothing is about to play
+    song.current_song_time = top + 17; tick(fl, 45)
+    assert (clip.start_marker, fl._markers) == (1.0, [])
+    assert in_place(clip, song, top - 1, 16.0)
+
+
+def test_the_start_marker_of_a_busy_loop_waits_until_it_stops():
+    song, fl, slot, top = late_close([Note(1 + i * .5, .1, HAT) for i in range(32)])
     settle(fl, song)
     clip = slot.clip
-    assert (clip.loop_start, clip.loop_end, clip.start_marker) == (0.0, 16.0, 0.0)
-    assert notes_of(clip) == [(0.0, KICK, 120), (0.0, HAT, 100)]
-    assert in_step(clip, song, top, 16.0) and not any('moved' in m for m in fl.logs)
+    for _ in range(40):
+        song.current_song_time += 0.4; tick(fl, 21)
+        assert clip.start_marker == 1.5 and in_place(clip, song, top - 1, 16.0)
+    clip.playing = False
+    tick(fl)
+    assert (clip.start_marker, fl._markers) == (1.0, [])
+
+
+def test_a_press_close_to_the_top_takes_a_nearer_line():
+    song, fl, first = looping_first()
+    keys = midi(song.tracks[2])
+    top = top_in(first, song)
+    song.current_song_time = top - 0.8      # the line a beat before has passed
+    press(fl, song, 16, keys)
+    assert fl._take['pre'] == ('q_eight', 0.5, top - 0.5)
+    tick(fl)
+    song.current_song_time = top - 0.5; tick(fl)
+    assert keys.clip_slots[0].clip.t0 == top - 0.5
+    song, fl, first = looping_first()
+    keys = midi(song.tracks[2])
+    top = top_in(first, song)
+    song.current_song_time = top - 0.1      # too close for any: FirstLoop starts it
+    press(fl, song, 16, keys)
+    tick(fl)
+    assert fl._take['pre'] is None and keys.clip_slots[0].clip.is_recording
+
+
+def test_cancelling_in_the_beat_before_the_top():
+    song, fl, slot, top = midi_take()
+    song.current_song_time = top - 1.5; tick(fl)
+    assert press(fl, song, 16) == 'FirstLoop: cancelled - it had not started yet'
+    song.current_song_time = top + 1; tick(fl)
+    assert not slot.has_clip and fl._take is None
+    song, fl, slot, top = midi_take()
+    start_take(song, fl, slot, top)
+    song.current_song_time = top - 0.3; tick(fl)
+    assert press(fl, song, 16) == 'FirstLoop: cancelled'
+
+
+def test_a_long_note_does_not_last_past_the_take():
+    song, fl, slot, top = midi_take()
+    start_take(song, fl, slot, top)
+    clip = slot.clip
+    clip.notes = [Note(15.0, 3.0, KICK), Note(3.0, 8.0, HAT)]   # lengthened by Live as the loop start moved
+    for _ in range(20):
+        song.current_song_time = max(top, song.current_song_time) + 0.02; tick(fl)
+    song.current_song_time = top + 4
+    press(fl, song, 16)
+    settle(fl, song)
+    assert sorted((n.start_time, n.duration) for n in clip.notes) == [(3.0, 8.0), (15.0, 2.0)]
+
+
+def test_deleting_the_track_while_it_records_is_no_error():
+    song, fl, slot, top = midi_take()
+    start_take(song, fl, slot, top)
+
+    class Gone(type(slot)):                 # what a deleted track's slot does in Live
+        clip = has_clip = property(lambda self: (_ for _ in ()).throw(RuntimeError('ClipSlot')))
+    slot.__class__ = Gone
+    song.tracks.pop(2)
+    song.current_song_time = top + 2
+    tick(fl, 3)
+    fl.run_polls()
+    assert fl._take is None and 'was deleted' in fl.msgs[-1]
+    assert not any('error' in m for m in fl.msgs)
 
 
 def test_seam_can_be_turned_off():

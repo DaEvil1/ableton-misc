@@ -211,7 +211,7 @@
         <div class="range"><input type="number" id="bpm_min" min="20" max="999" step="1">&ndash;<input type="number" id="bpm_max" min="20" max="999" step="1"> BPM</div></div>
       <div class="field"><label>Cancel if closed within<small>A quick second press throws the take away</small></label>
         <div class="range"><input type="number" id="cancel_under_seconds" min="0" max="5" step="0.1"> s</div></div>
-      <div class="field"><label>Join MIDI notes at a loop's ends<small>A hit this close to the start or end of a later loop becomes one note on its start (0: off)</small></label>
+      <div class="field"><label>Join MIDI notes at a loop's ends<small>A hit this close before the start of a later loop moves onto it; the same hit again at the end goes (0: off)</small></label>
         <div class="range"><input type="number" id="seam_ms" min="0" max="250" step="10"> ms</div></div>
       <div class="field"><label>Move bar 1 to where the loop closes</label>
         <label class="switch"><input type="checkbox" id="align_grid"><span></span></label></div>

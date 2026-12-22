@@ -361,6 +361,41 @@ class LiveProbe(ControlSurface):
             slot.delete_clip()
         return {'joined': joined, 'notes': got}
 
+    def _cmd_midi_rig(self):
+        # three new MIDI tracks: "Rig play" feeds "Rig take", and "Rig heard"
+        # records what "Rig take" puts out, so a test can play a take and
+        # see what Live played back (clear with keep removes them). midi_wire
+        # connects them, in a later command: Live offers a new track as an
+        # input only a moment after it's made
+        song = self.song()
+        for name in ('Rig play', 'Rig take', 'Rig heard'):
+            song.create_midi_track(-1)
+            song.tracks[-1].name = name
+        return [t.name for t in song.tracks[-3:]]
+
+    def _cmd_midi_wire(self):
+        for name, source in (('Rig take', 'Rig play'), ('Rig heard', 'Rig take')):
+            t = self._track(name)
+            t.input_routing_type = next(r for r in t.available_input_routing_types
+                                        if r.display_name.endswith(source))
+        self._track('Rig heard').arm = True
+        return True
+
+    def _cmd_midi_clip(self, track, slot, length, notes, looping=False):
+        # a MIDI clip with these notes ([pitch, time, duration, velocity])
+        s = self._track(track).clip_slots[slot]
+        s.create_clip(float(length))
+        s.clip.looping = looping
+        s.clip.add_new_notes(tuple(Live.Clip.MidiNoteSpecification(
+            pitch=p, start_time=float(t), duration=float(d), velocity=float(v)) for p, t, d, v in notes))
+        return s.clip.name
+
+    def _cmd_notes(self, track, slot):
+        clip = self._track(track).clip_slots[slot].clip
+        return {'notes': sorted([round(n.start_time, 4), n.pitch, round(n.duration, 4), n.velocity]
+                                for n in clip.get_notes_extended(0, 128, -10000.0, 100000.0)),
+                'position': clip.playing_position, 'song_time': self.song().current_song_time}
+
     def _cmd_tempo(self, bpm):
         self.song().tempo = bpm
         return self.song().tempo

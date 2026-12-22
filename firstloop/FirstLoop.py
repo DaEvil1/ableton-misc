@@ -45,17 +45,26 @@ TEMPO_HOLD_SECS = 0.3      # how long the tempo is put back after switching Arra
 GRACE_BEATS = 1.0          # closing this soon after the end of a bar or loop ends it there
 IN_STEP_BEATS = 0.005      # a finished loop this close to where it was recorded is in step
 JUMP_WAIT_TICKS = 10       # after moving a loop into step, wait this long before checking it again
-PREROLL_SECS = 0.3         # a loop that waits for the top starts recording this long before it
+PREROLL_SECS = 0.3         # a MIDI loop that waits for the top starts this long before it, if no line fits
+PREROLL_MIN_SECS = 0.1     # it starts on a beat (or 1/8, 1/16) line at least this long before the top
+LINE_MARGIN_SECS = 0.06    # Live makes a launch line if fired this long before it (0.05 s seen in Live 12.4)
+AIM_SECS = 0.35            # how long before a MIDI take ends its loop start is set (see _aim) ...
+AIM_MIN_SECS = 0.25        # ... and at least (Live 12.4 took no notice 0.07-0.15 s before)
+QUIET_SECS = 0.7           # a playing clip's start marker moves unheard with no notes for this long
+EARLY_TICKS = 20           # how often a recording MIDI take is checked for hits just before the top
 LIVE_LAG_SECS = 0.25       # Live acts on an unquantized fire within this (0.01-0.3 beats seen)
 ON_GRID_BEATS = 0.05       # a top or loop end this close to a bar line is on it
 # Live's launch quantization lines, coarsest first: a slot fired with one
 # blinks in Live until the line
 GRID = (('q_8_bars', 8), ('q_4_bars', 4), ('q_2_bars', 2), ('q_bar', 1))
+# the finer lines a MIDI take starts on (before the top) and, off the bar
+# lines or closed late, ends on: name, beats
+FINE_GRID = (('q_quarter', 1.0), ('q_eight', 0.5), ('q_sixtenth', 0.25))
 # Live.Song.Quantization in order (a clip's own launch quantization is this
 # index + 1, 0 being Global): the line spacing in bars or beats, None = none
 QUANTIZATIONS = (('q_no_q', None), ('q_8_bars', 'b8'), ('q_4_bars', 'b4'), ('q_2_bars', 'b2'),
                  ('q_bar', 'b1'), ('q_half', 2.0), ('q_half_triplet', 4.0 / 3), ('q_quarter', 1.0),
-                 ('q_quarter_triplet', 2.0 / 3), ('q_eighth', 0.5), ('q_eighth_triplet', 1.0 / 3),
+                 ('q_quarter_triplet', 2.0 / 3), ('q_eight', 0.5), ('q_eight_triplet', 1.0 / 3),
                  ('q_sixtenth', 0.25), ('q_sixtenth_triplet', 1.0 / 6), ('q_thirtytwoth', 0.125))
 JUMP_BEATS = 0.5           # the song position moving this much more or less than it plays is a jump
 RELAUNCH_OFF_BEATS = 0.05  # a relaunched loop further than this out of step is moved into step
@@ -80,6 +89,7 @@ class FirstLoop(ControlSurface):
         # dicts of slot, clip and, once measured, ref (a beat on FirstLoop's
         # own clock, song time + _shift), pos (where the clip played then),
         # loop_start and length
+        self._markers = []          # late-closed MIDI loops whose start marker is still to move
         self._phases = []
         self._shift = 0.0       # FirstLoop's clock - song time
         self._rebase = False    # the song position jumped or stopped: set _shift again
@@ -249,6 +259,11 @@ class FirstLoop(ControlSurface):
             self._say('error: %s (details in Log.txt)' % e)
             self._take = None
             self._restore_settings()
+        try:
+            self._marker_tick()
+        except Exception:
+            self.log_message(traceback.format_exc())
+            self._markers = []
         try:
             self._phase_tick()
         except Exception:
@@ -796,12 +811,15 @@ class FirstLoop(ControlSurface):
                 track.arm = True    # armed now, so the input is heard; fired on the top
             # The slot is fired on Live's launch quantization line at the
             # top, so Live blinks it while it waits. Audio: Live starts the
-            # take on that line, exactly on the top. MIDI: FirstLoop fires
-            # it again a moment before, so a hit on the top (or a little
-            # early) is in the take; the loop still starts on the top.
+            # take on that line, exactly on the top. MIDI: FirstLoop moves
+            # the launch up to a beat line before the top, so a hit on the
+            # top (or a little early) is in the take; the loop still starts
+            # on the top, on the clip's own grid.
             take['top'] = self._bar_line(top[0], top[0])
             take['midi'] = bool(_attr(track, 'has_midi_input', False))
-            take['start_at'] = take['top'] - (self._beats(PREROLL_SECS) if take['midi'] else 0.0)
+            take['start_at'] = take['top']
+            if take['midi']:
+                self._pick_preroll(take)
             self._blink_start(take)
             self._say('"%s" records from the top of the loop, in %.1f s - press again to cancel'
                       % (track.name, (top[0] - song.current_song_time) * 60.0 / song.tempo))
@@ -835,6 +853,31 @@ class FirstLoop(ControlSurface):
                 song.record_mode = True
         self._started(take, song.current_song_time)
 
+    def _pick_preroll(self, take):
+        # the line before the top a MIDI take starts on, or None (too close
+        # to the top, or no top on a line): FirstLoop then fires it itself
+        top = take['top']
+        now = self.song().current_song_time
+        early = self._beats(max(PREROLL_MIN_SECS, self._cfg['seam_ms'] / 1000.0 + 0.02))
+        take['pre'] = None
+        for name, size in FINE_GRID:
+            line = math.floor((top - early) / size + 1e-9) * size
+            if line - self._beats(LINE_MARGIN_SECS) > now:
+                take['pre'] = (name, size, line)
+                take['start_at'] = line
+                return
+        take['start_at'] = max(now, top - self._beats(PREROLL_SECS))
+
+    def _fire_on(self, slot, name):
+        # fire a slot on the next line of a launch quantization; it's off
+        # again straight after (a take in hand keeps it off)
+        song = self.song()
+        song.clip_trigger_quantization = getattr(Live.Song.Quantization, name)
+        try:
+            slot.fire()
+        finally:
+            song.clip_trigger_quantization = Live.Song.Quantization.q_no_q
+
     def _started(self, take, beat):
         song = self.song()
         take['start_beat'] = beat
@@ -867,11 +910,7 @@ class FirstLoop(ControlSurface):
             size = bars * bpb
             line = (math.floor(now / size + 1e-9) + 1) * size
             if ok(line):
-                song.clip_trigger_quantization = getattr(Live.Song.Quantization, name)
-                try:
-                    take['slot'].fire()
-                finally:
-                    song.clip_trigger_quantization = Live.Song.Quantization.q_no_q
+                self._fire_on(take['slot'], name)
                 take[key] = line
                 return line
         return None
@@ -991,6 +1030,9 @@ class FirstLoop(ControlSurface):
         anchor = take['start_beat']
         if take['top'] is not None and take['top'] > anchor:
             anchor = take['top']        # fired a moment before the top: the loop starts on it
+        midi = bool(_attr(take['track'], 'has_midi_input', False))
+        if midi:
+            anchor = max(anchor, self._origin(take))    # Live started late: a loop from there
         unit = take['cycle'] if take['mode'] == 'top' and take['cycle'] else self._beats_per_bar()
         count = _whole(now - anchor, unit)
         take['anchor'] = anchor
@@ -999,16 +1041,22 @@ class FirstLoop(ControlSurface):
         end = anchor + count * unit
         # On a bar line (a loop from the top, with bar 1 moved), Live ends
         # the take itself on its launch quantization line, exactly there,
-        # and blinks it until then. Else FirstLoop ends it, a moment after
-        # the end on a MIDI track, so a hit on the end (a little late) is in
-        # the take and joins the start of the loop.
+        # and blinks it until then. Else FirstLoop ends it. On a MIDI track
+        # that's on the first 1/16 line past the end (plus a moment, so a
+        # hit on the end that's a little late is in the take): Live then
+        # ends it at a time known beforehand, and _aim has it play on in step.
         line = self._bar_line(end)
         take['end_at'] = end if line is None else line
         take['on_grid'] = line is not None and take['mode'] == 'top'
         tail = 0.0
-        if not take['on_grid'] and _attr(take['track'], 'has_midi_input', False):
-            tail = self._beats(self._cfg['seam_ms'] / 1000.0)
-        take['stop_at'] = take['end_at'] + tail
+        soonest = now + self._beats(AIM_MIN_SECS)
+        if midi and song.is_playing and not (take['on_grid'] and take['end_at'] >= soonest):
+            if not take['on_grid']:
+                tail = self._beats(self._cfg['seam_ms'] / 1000.0)
+            take['on_grid'] = False
+            size = FINE_GRID[-1][1]
+            take['line'] = math.ceil(max(take['end_at'] + tail, soonest) / size - 1e-6) * size
+        take['stop_at'] = take.get('line', take['end_at'])
         if now >= take['stop_at'] - 1e-6 or not song.is_playing:
             self._end_take(take)
         else:
@@ -1071,6 +1119,9 @@ class FirstLoop(ControlSurface):
                 else:
                     self._started(take, take['top'])
                 del take['start_at']
+            elif take.get('pre') and song.is_playing:
+                if not self._pre_start(take, now):
+                    return
             elif now >= take['start_at'] - self._tick_beats() or not song.is_playing:
                 del take['start_at']
                 self._launch(take, armed_now=False)
@@ -1082,11 +1133,14 @@ class FirstLoop(ControlSurface):
             return
         if 'closed_at' not in take:
             self._note_origin(take, now)
+            self._catch_early(take, now)
         if 'end_at' not in take:
             return
         if 'closed_at' not in take:
+            if song.is_playing:
+                self._aim(take, now)
             if take.get('live_stops') and song.is_playing:
-                if now >= take['end_at']:
+                if now >= take['stop_at']:
                     self._end_take(take, fire=False)    # Live ends it on the line
             elif now >= take['stop_at'] or not song.is_playing:
                 self._end_take(take)
@@ -1096,6 +1150,84 @@ class FirstLoop(ControlSurface):
         if 'finishing' in take:
             self._finish_later_loop(take)
 
+    def _pre_start(self, take, now):
+        # a MIDI take waiting for the line before the top; True once Live
+        # has started it there (or FirstLoop had to)
+        name, size, line = take['pre']
+        slot = take['slot']
+        if now < line:
+            if 'pre_fired' in take:
+                return False
+            if now >= line - self._beats(LINE_MARGIN_SECS):
+                self._pick_preroll(take)        # too late for this line: a nearer one
+            elif now >= line - size + 1e-6:
+                self._fire_on(slot, name)       # replaces the launch it blinks for
+                take['pre_fired'] = take['blink_start'] = line
+            else:
+                self._blink_start(take)
+            return False
+        if slot.has_clip and slot.clip.is_recording:
+            self._started(take, line)
+        elif now < line + self._beats(LIVE_LAG_SECS):
+            return False                        # Live starts it on its line: a moment more
+        else:
+            self.log_message('FirstLoop: Live did not start "%s" before the top; starting it now'
+                             % take['track'].name)
+            self._launch(take, armed_now=False)
+        del take['start_at']
+        return True
+
+    def _origin(self, take):
+        # the song beat a take's clip beat 0 was recorded at
+        seen = sorted(take.get('origins') or [take['start_beat']])
+        origin = seen[len(seen) // 2]
+        near = round(origin / FINE_GRID[-1][1]) * FINE_GRID[-1][1]
+        if 'pre_fired' in take and abs(origin - near) < IN_STEP_BEATS:
+            return near                         # Live started it exactly on its line
+        return origin
+
+    def _catch_early(self, take, now):
+        # Hits just before the top belong on it, and have to be there before
+        # the take ends: Live plays the loop on at once, and takes up a
+        # changed note only some 0.3 s later. Checked all through the take,
+        # as Live shows a held note only once it is let go.
+        if take['set_tempo'] or not take.get('midi') or take['top'] is None:
+            return
+        window = self._beats(self._cfg['seam_ms'] / 1000.0)
+        if window <= 0 or now < take['top'] + window + self._beats(0.05) or 'origins' not in take:
+            return
+        take['early_wait'] = take.get('early_wait', 0) - 1
+        if take['early_wait'] > 0:
+            return
+        take['early_wait'] = EARLY_TICKS
+        slot = take['slot']
+        start = take['top'] - self._origin(take)
+        if start > 0 and slot.has_clip and slot.clip.is_recording:
+            _early_to_start(slot.clip, start, window)
+
+    def _aim(self, take, now):
+        # As a take ends, Live plays it on from its loop's start (seen in Live
+        # 12.4), so that is put, while it still records, where the loop will
+        # be at that moment: no hits from before the top, and nothing to move
+        # afterwards. Only just before the end: Live lengthens a note that is
+        # held down meanwhile (seen in Live 12.4; _settle_midi cuts it).
+        slot, end = take['slot'], take['stop_at']
+        if not _attr(take['track'], 'has_midi_input', False):
+            return
+        if 'aimed' not in take and now >= end - self._beats(AIM_SECS):
+            if not (slot.has_clip and slot.clip.is_recording):
+                return
+            origin = self._origin(take)
+            start = max(0.0, take['anchor'] - origin)
+            into = _round_loop(end - origin - start, take['loop_beats'])
+            take['aimed'] = into
+            slot.clip.loop_start = start + into
+            slot.clip.start_marker = start + into
+        size = FINE_GRID[-1][1]
+        if 'line' in take and not take.get('live_stops') and now >= end - size + 1e-6:
+            self._fire_on(slot, FINE_GRID[-1][0])
+            take['live_stops'] = True
+
     def _note_origin(self, take, now):
         # Where the recording really starts, in song time: Live starts it a
         # little after the fire (0.01-0.3 beats in Live 12). The recording
@@ -1103,7 +1235,8 @@ class FirstLoop(ControlSurface):
         slot = take['slot']
         if take['set_tempo'] or now - take.get('start_beat', now) < 0.25:
             return
-        if not (slot.has_clip and slot.clip.is_recording):
+        clip = _attr(slot, 'clip')      # None if its track was deleted in Live
+        if clip is None or not _attr(clip, 'is_recording', False):
             return
         seen = take.setdefault('origins', [])
         seen.append(now - _attr(slot.clip, 'playing_position', 0.0))
@@ -1137,12 +1270,11 @@ class FirstLoop(ControlSurface):
                 self._restore_settings()
                 self._say('the clip did not finish recording; left as it is')
             return
-        # Live plays the clip on from its start, in step with where it was
-        # recorded (seen in Live 12.4). Its loop becomes the whole bars or
-        # loops from the anchor; _align then moves it back into step if the
-        # loop is shorter than the recording (a late close).
-        seen = sorted(take.get('origins') or [take['start_beat']])
-        origin = seen[len(seen) // 2]
+        # Live plays the clip on from its loop's start, in step with where it
+        # was recorded (seen in Live 12.4). Its loop becomes the whole bars
+        # or loops from the anchor; _align then moves it back into step if
+        # needed (audio closed late).
+        origin = self._origin(take)
         start = max(0.0, take['anchor'] - origin)
         length = take['loop_beats']
         if clip.is_midi_clip:
@@ -1155,32 +1287,60 @@ class FirstLoop(ControlSurface):
         take['align'] = {'origin': origin, 'start': start, 'wait': 3, 'jumps': 0}
 
     def _settle_midi(self, take, clip, start, length, origin):
-        # Live plays a take on from the clip's beginning as it ends (seen in
-        # Live 12.4), which is in step only if the recording began exactly
-        # a loop (or whole loops) before it ended. It began a little early
-        # on a Loop (from the top) and ended a little late on a Loop now, so
-        # the notes go round the loop to where Live plays them: the loop
-        # becomes clip beats 0 to its length, and plays in step at once.
-        recorded = clip.loop_end            # the take's length, before the loop is set
+        # The loop plays in step already (see _aim); the notes stay where they
+        # are. The ends join up, and what was played before the loop's start
+        # or after its end goes.
         if self._cfg['seam_ms'] > 0:
             joined = _join_seam(clip, start, length, self._beats(self._cfg['seam_ms'] / 1000.0))
             if joined:
                 self.log_message('FirstLoop: joined %d note%s at the ends of "%s"'
                                  % (joined, 's' if joined != 1 else '', take['track'].name))
-        # what was played before the loop's start or after its end isn't in
-        # the loop (the seam has those near it); the rest goes round
         notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
         outside = [n.note_id for n in notes if not start - 1e-6 <= n.start_time < start + length - 1e-6]
         if outside:
             clip.remove_notes_by_id(outside)
             notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
-        for n in notes:
-            n.start_time = _round_loop(n.start_time - recorded, length)
-        clip.apply_note_modifications(notes)
-        top = _round_loop(start - recorded, length)     # where the loop's start went
-        _place_loop(clip, 0.0, length, top)
-        # Live plays clip beat 0 where the take ended: origin + recorded
-        take['align'] = {'origin': origin + recorded, 'start': 0.0, 'wait': 3, 'jumps': 0}
+        # a note can't last past the end of the take (Live may have lengthened it)
+        recorded = max(start + length, take['stop_at'] - origin)
+        if any(n.start_time + n.duration > recorded + 1e-6 for n in notes):
+            for n in notes:
+                n.duration = min(n.duration, recorded - n.start_time)
+            clip.apply_note_modifications(notes)
+        # closed late, the start marker is not on the loop's start: _marker_tick
+        # puts it there when that can't be heard
+        late = take.get('aimed', 0.0) > 1e-6
+        _place_loop(clip, start, length, None if late else start)
+        if late:
+            self._markers.append({'slot': take['slot'], 'clip': clip, 'start': start, 'wait': 2 * EARLY_TICKS})
+        take['align'] = {'origin': origin, 'start': start, 'wait': JUMP_WAIT_TICKS, 'jumps': 0}
+
+    def _marker_tick(self):
+        # Moving the start marker of a clip that plays also moves what it
+        # plays, for about half a second even if moved back at once (seen in
+        # Live 12.4). So it waits until the clip has stopped, is launched
+        # again, or has nothing to play for a moment.
+        for m in list(self._markers):
+            clip = _attr(m['slot'], 'clip')
+            if clip is None or clip != m['clip'] or _attr(clip, 'is_recording', False):
+                self._markers.remove(m)
+                continue
+            start = m['start']
+            off = clip.start_marker - start
+            if _attr(m['slot'], 'is_triggered', False):
+                if not self._cfg['relaunch_in_step']:   # else _phase_one sets it
+                    clip.start_marker = start
+                self._markers.remove(m)
+            elif not clip.is_playing:
+                clip.start_marker = start
+                self._markers.remove(m)
+            else:
+                m['wait'] -= 1
+                if m['wait'] <= 0:
+                    m['wait'] = EARLY_TICKS // 4    # a quiet moment may be short
+                    if _quiet(clip, abs(off) + self._beats(QUIET_SECS)):
+                        clip.start_marker = start
+                        clip.move_playing_pos(off)
+                        self._markers.remove(m)
 
     def _align(self, take, clip):
         # Live's clip position plays in the same song time we read it in, so
@@ -1667,49 +1827,102 @@ def _round_loop(beat, length):
     return 0.0 if length - beat < 1e-6 or beat < 1e-9 else beat
 
 
+def _early_to_start(clip, start, window):
+    """A hit up to `window` beats before a loop's start, with none of its
+    pitch just after it, is the hit on the start, a little early: it moves
+    there. The rest is left for _join_seam. Returns how many moved."""
+    notes = clip.get_notes_extended(0, 128, start - window, 2 * window)
+    late = set(n.pitch for n in notes if n.start_time >= start - 1e-6)
+    nearest = {}
+    for n in notes:
+        if n.pitch not in late and n.start_time >= start - window:
+            if n.pitch not in nearest or n.start_time > nearest[n.pitch].start_time:
+                nearest[n.pitch] = n
+    ids = set(n.note_id for n in nearest.values())
+    if ids:
+        for n in notes:
+            if n.note_id in ids:
+                n.start_time = start
+        clip.apply_note_modifications(notes)
+    return len(ids)
+
+
 def _join_seam(clip, start, length, window):
-    """Notes hit at a loop's start and end are the same hit, a loop apart:
-    every note within `window` beats of the start (before or after it) or
-    of the end (wrapped round to the start) joins the others of its pitch
-    as one note, on the earliest of them but not before the start, as loud
-    as the loudest. Notes before the start or past the end would otherwise
-    not play; one hit at both ends would play twice. Returns how many notes
-    were joined (each kept one, and each one removed)."""
+    """Make a MIDI loop's ends meet, moving as little as possible. Per pitch:
+    the hit on the start is the one just after it, else the nearest just
+    before it (moved onto it), else one just past the end (as late as it
+    was). The same hit played again at the end, up to half a window before
+    it or past it, goes, and the one on the start is as loud as the louder.
+    Every other hit stays: a flam or a pickup before the end, and one before
+    the start goes to the end of the loop unless something is there. Returns
+    how many notes were changed or removed."""
     if window <= 0 or length <= 4 * window:
         return 0
     end = start + length
-    notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
     by_pitch = {}
-    for n in notes:
+    for n in clip.get_notes_extended(0, 128, -10000.0, 100000.0):
         t = n.start_time
-        if start - window <= t < start + window:
-            at = t
-        elif end - window <= t < end + window:
-            at = t - length             # a loop later: the same spot as the start
+        kind = ('early' if start - window <= t < start - 1e-6 else
+                'first' if start - 1e-6 <= t < start + window else
+                'last' if end - window <= t < end - 1e-6 else
+                'past' if end - 1e-6 <= t < end + window else None)
+        if kind:
+            by_pitch.setdefault(n.pitch, {}).setdefault(kind, []).append(n)
+    changes, drop = {}, []              # note_id: (start, velocity)
+    for kinds in by_pitch.values():
+        for group in kinds.values():
+            group.sort(key=lambda n: n.start_time)
+        early, first, last, past = [kinds.get(k, []) for k in ('early', 'first', 'last', 'past')]
+        if start < 1e-6 and first and first[0].start_time < 1e-6 and last:
+            # it sounded already as the recording began, so Live put it there:
+            # the one before the end is where it was really hit
+            drop.append(first.pop(0).note_id)
+            if not first and not past:
+                continue
+        same = list(past)               # hits on the end: the start's, a loop later
+        if first:
+            hit, at = first[0], first[0].start_time
+        elif early:
+            hit, at = early.pop(), start
+        elif past:
+            hit = same.pop(0)
+            at = max(start, hit.start_time - length)
         else:
-            continue
-        by_pitch.setdefault(n.pitch, []).append((at, n))
-    moves, drop = {}, []                # note_id: (start, velocity)
-    for group in by_pitch.values():
-        group.sort(key=lambda g: g[0])
-        at, keep = group[0]
-        at = max(start, at)
-        loudest = max(getattr(n, 'velocity', 0) for _, n in group)
-        if abs(keep.start_time - at) > 1e-9 or len(group) > 1:
-            moves[keep.note_id] = (at, loudest)
-        drop += [n.note_id for _, n in group[1:]]
-    if not moves:
-        return 0
+            continue                    # only a pickup before the end: it stays
+        if not past and last and last[-1].start_time >= end - window / 2.0:
+            same.append(last[-1])
+        velocity = max([getattr(n, 'velocity', 0) for n in [hit] + same])
+        if abs(hit.start_time - at) > 1e-9 or velocity != getattr(hit, 'velocity', 0):
+            changes[hit.note_id] = (at, velocity)
+        drop += [n.note_id for n in same]
+        for n in early:
+            if last or past:
+                drop.append(n.note_id)
+            else:
+                changes[n.note_id] = (n.start_time + length, getattr(n, 'velocity', 0))
     if drop:            # first, so a moved note never lands on one still there
         clip.remove_notes_by_id(drop)
-    notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
-    for n in notes:
-        if n.note_id in moves:
-            n.start_time, velocity = moves[n.note_id]
-            n.velocity = max(getattr(n, 'velocity', 0), velocity)
-            n.duration = min(n.duration, length)
-    clip.apply_note_modifications(notes)
-    return len(moves) + len(drop)
+    if changes:
+        notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+        for n in notes:
+            if n.note_id in changes:
+                n.start_time, n.velocity = changes[n.note_id]
+                n.duration = min(n.duration, length)
+        clip.apply_note_modifications(notes)
+    return len(changes) + len(drop)
+
+
+def _quiet(clip, beats):
+    # nothing sounds or starts in a playing MIDI clip for this many beats
+    start, length = clip.loop_start, clip.loop_end - clip.loop_start
+    if beats >= length:
+        return False
+    at = clip.playing_position - start
+    for n in clip.get_notes_extended(0, 128, start, length):
+        t = n.start_time - start
+        if (t - at) % length < beats or (at - t) % length < min(n.duration, length - t) + 0.05:
+            return False
+    return True
 
 
 def _place_loop(clip, start, length, play_at):
@@ -1722,7 +1935,8 @@ def _place_loop(clip, start, length, play_at):
     clip.loop_start = start
     clip.loop_end = end
     clip.end_marker = end
-    clip.start_marker = play_at
+    if play_at is not None:
+        clip.start_marker = play_at
     clip.looping = True
 
 
