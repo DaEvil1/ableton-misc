@@ -20,7 +20,7 @@ STATUS_PATH = os.path.join(tempfile.gettempdir(), 'FirstLoop', 'status.json')
 
 # what a pad can do; LOOPING_ROLES are the looping itself, the rest helpers
 ROLES = ('loop', 'loop_now', 'redo', 'save_section', 'section',
-         'undo', 'mute', 'prev_track', 'next_track', 'stop_clips', 'metronome', 'tempo_reset')
+         'undo', 'mute', 'prev_track', 'next_track', 'stop_clips', 'metronome', 'tempo_reset', 'tempo_undo')
 LOOPING_ROLES = ('loop', 'loop_now', 'redo', 'save_section', 'section')
 ROLE_NAMES = {
     'loop': 'Loop',
@@ -35,6 +35,7 @@ ROLE_NAMES = {
     'stop_clips': 'Stop all clips',
     'metronome': 'Metronome on/off',
     'tempo_reset': "Back to the first loop's tempo",
+    'tempo_undo': "Undo the first loop's tempo change",
 }
 
 # what a knob can do
@@ -70,7 +71,7 @@ DEFAULTS = {
     'pads': dict([('A16', 'loop'), ('A14', 'loop_now'), ('A15', 'redo'), ('A13', 'save_section')]
                  + [('A%d' % n, 'section') for n in range(1, 9)]
                  + [('B16', 'undo'), ('B15', 'mute'), ('B13', 'prev_track'), ('B14', 'next_track'),
-                    ('B12', 'tempo_reset'), ('B11', 'metronome'), ('B9', 'stop_clips')]),
+                    ('B12', 'tempo_reset'), ('B11', 'metronome'), ('B10', 'tempo_undo'), ('B9', 'stop_clips')]),
     # the six knobs, K1-K6, on control banks A, B and C
     'knobs': {'A1': 'tempo', 'A2': 'volume', 'A3': 'send_a', 'A4': 'send_b',
               'A5': 'pitch', 'A6': 'macro'},

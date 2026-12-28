@@ -33,6 +33,10 @@ test set (the cases delete clips and the tracks they make), then run
 `python tools/live_test.py --test-set`, or name cases: `slower faster
 cancel redo delete delete_quick layer early_close knobs`. `--state` prints what Live has.
 
+`powershell -ExecutionPolicy Bypass -File tools\restart_live.ps1` restarts Live
+to load script changes, with nobody at the PC: it answers No to Live's "recover
+your work?" and waits for LiveProbe. It ends Live without saving.
+
 `python tools/arrangement_test.py --test-set` runs FirstLoop with Arrangement
 Record on and reads the arrangement back (which clips, the gaps, the tempo
 change): `takes layer other_track no_grid`. The `live_*` and `lanes` cases

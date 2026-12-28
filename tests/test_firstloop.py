@@ -8,6 +8,7 @@ when the parameter is None); the first real-Live bug came from not doing so.
 """
 import copy
 import json
+import math
 import os
 import sys
 import tempfile
@@ -64,8 +65,8 @@ class Clip:
     @start_marker.setter
     def start_marker(self, beat):
         # moving the start marker of a clip that plays moves what it plays
-        # as far (seen in Live 12.4)
-        if getattr(self, 'launched', None) and self.is_midi_clip and self.is_playing:
+        # as far (seen in Live 12.4, MIDI and audio)
+        if getattr(self, 'launched', None) and self.is_playing:
             at, pos = self.launched
             self.launched = (at, pos + beat - self._start_marker)
         self._start_marker = beat
@@ -82,6 +83,8 @@ class Clip:
         length = self.loop_end - self.loop_start
         if self.launched is None or length <= 0:
             return self.loop_start
+        # counted from its launch, so a new loop length moves a clip that
+        # has gone round (seen in Live 12.4)
         at, pos = self.launched
         return self.loop_start + (pos - self.loop_start + now - at) % length
 
@@ -1231,10 +1234,10 @@ def test_without_arrangement_record_the_jump_leaves_it_alone():
     assert song.record_mode is False
 
 
-def layer_of_two():
+def layer_of_two(tempo=125.0):
     """The first loop (16 beats) and a layer on the keys two loops long,
     recorded from the top; the layer's slot and that top."""
-    song, fl, first = looping_first()
+    song, fl, first = looping_first(tempo)
     keys = song.tracks[2]
     play(song, 1.5)
     top = top_in(first, song)
@@ -1393,7 +1396,7 @@ def test_sections_keep_their_pads():
 def test_banks_a_and_b_are_used_and_c_is_free():
     setup()
     bank_a = [36 + i for i in range(8)] + [48, 49, 50, 51]
-    bank_b = [35 + 16 + p for p in (9, 11, 12, 13, 14, 15, 16)]
+    bank_b = [35 + 16 + p for p in (9, 10, 11, 12, 13, 14, 15, 16)]
     assert sorted(BE.REG) == sorted(bank_a + bank_b)    # notes 68-83 (bank C) reach the tracks
     assert sorted(EE.KNOBS) == sorted(S.DEFAULTS['knob_ccs'])
 
@@ -1596,6 +1599,237 @@ def test_helper_pads():
 def test_tempo_reset_needs_a_first_loop():
     song, fl = setup()
     assert 'no first loop' in press(fl, song, 12, bank='B')
+
+
+# ------------------------------------------------------------- tempo undo --
+def undo_tempo(fl, song):
+    said = len(fl.msgs)
+    press(fl, song, 10, bank='B')
+    for _ in range(100):                    # it may wait for a line, then checks
+        play(song, 0.02 if song.is_playing else 0); tick(fl)
+    assert not fl._undoing and fl._refitted == []
+    return fl.msgs[said]
+
+
+def with_first(clip, first, length):
+    # a loop recorded from the first loop's top is where the first loop is
+    off = (clip.playing_position - clip.loop_start) - (first.playing_position - first.loop_start)
+    return abs((off + length / 2) % length - length / 2) < 1e-6
+
+
+def on_a_bar(clip, song):
+    top = song.current_song_time - (clip.playing_position - clip.loop_start)
+    return abs((top + 2) % 4 - 2) < 1e-6
+
+
+def test_tempo_undo_on_a_sequenced_sound():
+    # a real take (28 Dec 2026): held notes over a sequenced sound at 125 BPM,
+    # 11.64 s long, came out as 4 bars at 82.5, the sequence at 2/3 speed
+    starts = [0.0, 2.9992, 6.0227, 9.0642, 12.0758, 15.0871, 18.1409, 21.1643, 22.7123]
+    song, fl = setup(tempo=125.0)
+    keys = song.tracks[2]
+    press(fl, song, 16, keys)
+    clip = keys.clip_slots[0].clip
+    song.current_song_time += 24.24187453
+    clip.notes = [Note(t, 1.5, 60 + i) for i, t in enumerate(starts)]
+    press(fl, song, 16); settle(fl, song)
+    assert abs(song.tempo - 82.5) < 0.01 and clip.loop_end == 16.0
+    fitted = [(n.start_time, n.duration) for n in clip.notes]
+    assert status(fl)['tempo_undo'] == {'tempo': 125.0, 'bars': 6}
+    play(song, 2.0)
+    msg = undo_tempo(fl, song)
+    assert msg == ('FirstLoop: tempo 125.00 BPM, the first loop is 6 bars now, 1.0% faster than you played it'
+                   ' - press again for 82.50')
+    assert song.tempo == 125.0
+    assert (clip.loop_start, clip.loop_end, clip.end_marker) == (0.0, 24.0, 24.0)
+    # every note is within 1% of where it was played, nearer the beat
+    for n, t in zip(clip.notes, starts):
+        assert abs(n.start_time - t * 24.0 / 24.24187453) < 1e-3
+    assert max(abs(n.start_time - round(n.start_time)) for n in clip.notes[:8]) < 0.07
+    assert on_a_bar(clip, song)
+    st = status(fl)
+    assert (st['first_loop']['bars'], st['first_loop']['tempo']) == (6, 125.0)
+    assert st['tempo_undo'] == {'tempo': 82.5, 'bars': 4}
+    assert clip.name == '>> first loop (6 bars)'
+    song.tempo = 90.0                       # the tempo reset pad goes to the tempo it has now
+    assert 'back to 125.00' in press(fl, song, 12, bank='B')
+    # and back again, as it was
+    msg = undo_tempo(fl, song)
+    assert '4 bars now - press again for 125.00' in msg
+    assert abs(song.tempo - 82.5) < 0.01 and clip.loop_end == 16.0 and on_a_bar(clip, song)
+    for n, (t, d) in zip(clip.notes, fitted):
+        assert abs(n.start_time - t) < 1e-6 and abs(n.duration - d) < 1e-6
+
+
+def test_tempo_undo_keeps_the_layers_in_step():
+    # 8 s at 180 BPM: 4 bars at 120, or 6 at 180
+    for at in (0.3, 3.1, 7.7, 12.9):
+        song, fl, slot, top = layer_of_two(180.0)
+        first, clip = song.tracks[0].clip_slots[0].clip, slot.clip
+        clip.notes = [Note(0, .5), Note(20, .5)]
+        copied = song.tracks[2].clip_slots[1]   # a section's copy of the layer, not playing
+        copied.clip = copy.copy(clip); copied.clip.playing = False
+        play(song, at)
+        before, was = first.playing_position * 1.5, song.current_song_time
+        undo_tempo(fl, song)
+        assert abs(song.tempo - 180.0) < 1e-6
+        assert (first.loop_end, clip.loop_start, clip.loop_end, copied.clip.loop_end) == (24.0, 0.0, 48.0, 48.0)
+        assert [n.start_time for n in clip.notes] == [n.start_time for n in copied.clip.notes] == [0.0, 30.0]
+        assert on_a_bar(first, song) and with_first(clip, first, 24.0)
+        moved = first.playing_position - before - (song.current_song_time - was)
+        assert abs((moved + 12) % 24 - 12) <= 3.0   # half a bar at most, and up to a beat before the line
+        assert song.clip_trigger_quantization == 'q_bar'
+        assert not any('refitted loop' in m for m in fl.logs)       # right at once
+        # stopped and launched again, it still starts in step
+        slot.stop(); tick(fl)
+        song.current_song_time += 60.3; tick(fl)
+        slot.fire(); tick(fl)
+        song.current_song_time += 4.0; tick(fl)
+        assert clip.is_playing and with_first(clip, first, 24.0)
+
+
+def test_tempo_undo_fits_a_loop_that_starts_inside_its_clip():
+    # a MIDI layer has a beat before its top; its start marker moves as it plays
+    song, fl, first = looping_first(180.0)
+    keys = midi(song.tracks[2])
+    play(song, 1.5)
+    top = top_in(first, song)
+    press(fl, song, 16, keys)
+    song.current_song_time = top - 1.5; tick(fl)
+    song.current_song_time = top - 1; tick(fl)
+    clip = keys.clip_slots[0].clip
+    clip.notes = [Note(5.0, .5)]
+    song.current_song_time = top + 4; tick(fl)
+    press(fl, song, 16); settle(fl, song)
+    assert (clip.loop_start, clip.loop_end, clip.start_marker) == (1.0, 17.0, 1.0)
+    play(song, 2.2)
+    for want in ((1.5, 25.5, 7.5), (1.0, 17.0, 5.0)):
+        undo_tempo(fl, song)
+        got = (clip.loop_start, clip.loop_end, clip.notes[0].start_time)
+        assert max(abs(a - b) for a, b in zip(got, want)) < 1e-6
+        assert with_first(clip, first, first.loop_end) and on_a_bar(first, song)
+    assert not any('refitted loop' in m for m in fl.logs)
+    # Live launched it from where it was; its start marker goes back once it
+    # stops, not while it plays, however quiet it is
+    marker = clip.start_marker
+    song.current_song_time += 1.0; tick(fl, 200)
+    assert clip.start_marker == marker != 1.0 and with_first(clip, first, first.loop_end)
+    keys.clip_slots[0].stop(); tick(fl)
+    assert abs(clip.start_marker - 1.0) < 1e-6
+
+
+def test_tempo_undo_waits_for_a_line_far_enough_ahead():
+    # Live plays the old start if the line is closer than about 0.1 s
+    song, fl, first = looping_first(180.0)
+    slot = song.tracks[0].clip_slots[0]
+    for before, waits in ((0.2, True), (0.4, False), (2.1, True), (3.99, False)):
+        song.current_song_time = math.ceil(song.current_song_time / 4 + 1) * 4 - before
+        tempo, quantized = song.tempo, len(slot.quantized)
+        press(fl, song, 10, bank='B')
+        assert (fl._undoing, song.tempo == tempo, slot.is_triggered) == (waits, waits, not waits)
+        for _ in range(12):
+            play(song, 0.01); tick(fl)
+        assert len(slot.quantized) == quantized + 1 and song.tempo != tempo
+        assert song.clip_trigger_quantization == 'q_bar'
+        for _ in range(100):
+            play(song, 0.02); tick(fl)
+        assert on_a_bar(first, song) and not any('refitted loop' in m for m in fl.logs)
+
+
+def test_a_section_saved_after_a_tempo_undo_starts_from_the_loops_start():
+    song, fl, first = looping_first(180.0)
+    first.notes = [Note(i, 1.0) for i in range(16)]     # never quiet
+    drums = song.tracks[0]
+    play(song, 2.0)
+    undo_tempo(fl, song)
+    assert first.start_marker != 0.0
+    capture = song.capture_and_insert_scene
+
+    def with_clips():                       # Live copies what plays into the new scene
+        capture()
+        slot = drums.clip_slots[song.scenes.index(song.view.selected_scene)]
+        slot.clip = copy.copy(first)
+    song.capture_and_insert_scene = with_clips
+    press(fl, song, 13)
+    section = drums.clip_slots[1]
+    assert section.clip.start_marker != 0.0
+    section.stop(); tick(fl)
+    assert section.clip.start_marker == 0.0
+
+
+def test_tempo_undo_keeps_audio_at_its_speed():
+    for kw in ({}, {'end_marker': True}):
+        song, fl, clip = record_audio(180.0, **kw)
+        layer = AudioClip(120.0, **kw)      # a layer, as Live leaves it: no marker at its end
+        layer.is_recording, layer.loop_end, layer.end_marker, layer.looping = False, 16.0, 16.0, True
+        layer.song, layer.launched = song, (song.current_song_time, 0.0)
+        song.tracks[2].clip_slots[0].clip = layer
+        for beats, spb in ((24.0, 60 / 180.0), (16.0, 0.5), (24.0, 60 / 180.0)):
+            undo_tempo(fl, song)
+            for c in (clip, layer):
+                assert c.loop_end == beats
+                for beat, within in ((1.0, 1e-6), (beats - 0.1, 1e-6), (beats, 0.01)):
+                    assert abs(c.seconds_at(beat) - beat * spb) < within, (kw, beats, beat, c.markers())
+
+
+def test_tempo_undo_leaves_older_clips_alone():
+    song, fl = setup(tempo=180.0)
+    old = Clip()
+    old.is_recording, old.loop_end, old.end_marker, old.looping = False, 8.0, 8.0, True
+    old.song, old.launched, old.notes = song, (100.0, 0.0), [Note(3, .5)]
+    song.tracks[1].clip_slots[2].clip = old
+    first_loop(fl, song)
+    undo_tempo(fl, song)
+    assert song.tempo == 180.0 and song.tracks[0].clip_slots[0].clip.loop_end == 24.0
+    assert (old.loop_end, old.notes[0].start_time, old.launched) == (8.0, 3, (100.0, 0.0))
+
+
+def test_tempo_undo_corrects_a_loop_live_moved_late():
+    song, fl, slot, top = layer_of_two(180.0)
+    first, clip = song.tracks[0].clip_slots[0].clip, slot.clip
+    play(song, 0.1)
+    press(fl, song, 10, bank='B')
+    song.current_song_time = fl._refitted[0]['check'] - 0.1; tick(fl)
+    assert clip.playing_position is not None and not slot.is_triggered
+    clip.launched = (clip.launched[0], clip.launched[1] - 0.2)
+    play(song, 0.2); tick(fl)
+    assert with_first(clip, first, 24.0)
+    play(song, 0.5); tick(fl)
+    assert fl._refitted == []
+    assert any('moved a refitted loop 0.200 beats into step' in m for m in fl.logs)
+
+
+def test_tempo_undo_with_loops_stopped():
+    song, fl, slot, top = layer_of_two(180.0)
+    first = song.tracks[0].clip_slots[0]
+    play(song, 1.1)
+    first.stop(); tick(fl)
+    undo_tempo(fl, song)                    # the layer says where the loops are
+    assert slot.clip.loop_end == 48.0 and first.clip.loop_end == 24.0 and on_a_bar(slot.clip, song)
+    song.is_playing = False; tick(fl)
+    undo_tempo(fl, song)                    # nothing plays: only refitted
+    assert slot.clip.loop_end == 32.0 and first.clip.loop_end == 16.0 and abs(song.tempo - 120.0) < 1e-6
+
+
+def test_tempo_undo_when_there_is_nothing_to_undo():
+    song, fl = setup(tempo=120.0)
+    assert 'no first loop' in press(fl, song, 10, bank='B')
+    press(fl, song, 16, song.tracks[0])
+    assert 'finish (or redo)' in press(fl, song, 10, bank='B')
+    play(song, 8); press(fl, song, 16); settle(fl, song)
+    assert status(fl)['tempo_undo'] is None
+    assert "didn't change the tempo" in press(fl, song, 10, bank='B')
+    song.tracks[0].clip_slots[0].clip = None
+    assert 'no first loop' in press(fl, song, 10, bank='B')
+
+
+def test_a_clip_that_cannot_be_refitted_is_reported():
+    song, fl, slot, top = layer_of_two(180.0)
+    def fail(notes):
+        raise RuntimeError('frozen')
+    slot.clip.apply_note_modifications = fail
+    assert '1 clip could not be fitted' in undo_tempo(fl, song)
+    assert song.tracks[0].clip_slots[0].clip.loop_end == 24.0 and abs(song.tempo - 180.0) < 1e-6
 
 
 def test_knobs_absolute():
