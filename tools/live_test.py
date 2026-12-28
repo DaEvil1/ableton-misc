@@ -622,11 +622,99 @@ def case_seam(p, track):
     return case
 
 
+def undo_fits(p, case, first, layer, tempo, bars, per_beat, what):
+    """After a tempo undo: the tempo, both loops' lengths, the first loop on
+    a bar line and the layer in step with it, now and a loop later."""
+    beats = bars * 4.0
+    for when in ('', ', a loop later'):
+        st = p.r('state')
+        a, b = clip_on(st, first), clip_on(st, layer)
+        if not when:
+            case.check(abs(st['tempo'] - tempo) < 0.05, '%s: tempo %.2f, want %.2f' % (what, st['tempo'], tempo))
+            for c, name in ((a, 'first loop'), (b, 'layer')):
+                length = c['loop_end'] - c['loop_start']
+                case.check(abs(length - beats) < 1e-3, '%s: the %s is %.3f beats, want %g' % (what, name, length, beats))
+            spb = 60.0 / tempo * per_beat
+            for beat, secs in a['warp_markers'][:-1]:
+                case.check(beat == 0 or abs(secs / beat / spb - 1) < 0.02,
+                           '%s: marker %.3f beats @ %.3f s' % (what, beat, secs))
+        case.check(a['is_playing'] and b['is_playing'], '%s: both play%s' % (what, when))
+        into = a['playing_position'] - a['loop_start']
+        off = (st['song_time'] - into + 2) % 4 - 2
+        case.check(abs(off) < 0.02, '%s: the first loop starts on a bar line (off by %.4f)%s' % (what, off, when))
+        off = (b['playing_position'] - b['loop_start'] - into + beats / 2) % beats - beats / 2
+        case.check(abs(off) < 0.02, '%s: the layer is in step with it (off by %.4f)%s' % (what, off, when))
+        if not when:
+            time.sleep(beats * 60.0 / tempo + 0.7)
+
+
+def undo_press(p, case, what):
+    # press it and watch how long the loops take to be where they should
+    case.notes.append(p.r('press', pad='B10'))
+    seen = []
+    for _ in range(8):
+        st = p.r('state')
+        seen.append(' '.join('%.3f' % (c['playing_position'] - c['loop_start'] - st['song_time'])
+                             for t in st['tracks'] for c in t['clips'] if c['is_playing']))
+        time.sleep(0.08)
+    case.notes.append('%s: clip - song position every 0.1 s or so: %s' % (what, ' | '.join(seen)))
+    case.check(len(set(seen[-2:])) == 1, '%s: the loops are in place within about 0.7 s' % what)
+    time.sleep(1.0)
+
+
+def case_undo(p, track, arrange=False):
+    case = Case('tempo undo: 4 bars at 120 become 6 at 180, with a MIDI layer, and back'
+                + (', with Arrangement Record on' if arrange else ''))
+    if arrange:
+        p.r('arrange', on=True)
+        time.sleep(1.0)
+    first_loop(p, track, Case('(first loop on audio)'), 180.0)
+    played = p.r('state')['tempo']          # the tempo of 4 bars, about 120
+    midi = midi_rig(p)
+    time.sleep(1.5)
+    p.r('midi_clip', track='Rig play', slot=0, length=4.0, looping=True, notes=[[60, 1.0, 0.5, 100]])
+    p.r('fire', track='Rig play', slot=0)
+    p.r('select', track=midi)
+    p.r('press', pad='A16')
+    wait_for(p, 'the layer to start', lambda st: recording(st, midi), secs=20.0)
+    top = p('state')['firstloop']['take']['top']
+    press_at(p, 'A16', top + 4.0)
+    wait_for(p, 'the layer to finish', lambda st: not recording(st, midi), secs=12.0)
+    p.r('fire', track='Rig play', slot=-1)
+    time.sleep(1.5)
+    slot = clip_on(p.r('state'), midi)['slot']
+    before = p.r('notes', track=midi, slot=slot)['notes']
+    case.check(len(before) >= 2, 'the layer has notes (%d)' % len(before))
+    ratio = 60.0 * 24 / 180.0 / (60.0 * 16 / played)    # whole bars: a little off the length played
+    undo_press(p, case, 'undo')
+    after = p.r('notes', track=midi, slot=slot)['notes']
+    case.check(len(after) == len(before) and
+               all(abs(x[0] * 1.5 - y[0]) < 2e-3 and abs(x[2] * 1.5 - y[2]) < 2e-3 for x, y in zip(before, after)),
+               'its notes are at 1.5 times their beat (%r -> %r)' % (before[:2], after[:2]))
+    undo_fits(p, case, track, midi, 180.0, 6, 1.0 / ratio, 'undone')
+    undo_press(p, case, 'back')
+    undo_fits(p, case, track, midi, played, 4, 1.0, 'back')
+    after = p.r('notes', track=midi, slot=slot)['notes']
+    case.check(len(after) == len(before) and all(abs(x[0] - y[0]) < 2e-3 for x, y in zip(before, after)),
+               'its notes are back')
+    if not arrange:
+        st = p.r('state')
+        clip = clip_on(st, midi)
+        anchor = st['song_time'] - (clip['playing_position'] - clip['loop_start'])
+        p.r('quantization', name='q_bar')
+        relaunch(p, case, midi, anchor, 16.0, 8.0, 'the layer, stopped and launched on its bar 3, plays from there')
+    return case
+
+
+def case_undo_arranging(p, track):
+    return case_undo(p, track, arrange=True)
+
+
 CASES = {'slower': case_slower, 'faster': case_faster, 'cancel': case_cancel, 'redo': case_redo,
          'delete': case_delete_noticed, 'delete_quick': case_delete_quick, 'layer': case_layer, 'top': case_top, 'wait_cancel': case_wait_cancel,
          'knobs': case_knobs, 'now_blink': case_now_blink, 'seam': case_seam, 'top_midi': case_top_midi,
          'heard': case_heard, 'heard_late': case_heard_late, 'heard_now': case_heard_now,
-         'relaunch': case_relaunch}
+         'relaunch': case_relaunch, 'undo': case_undo, 'undo_arranging': case_undo_arranging}
 
 
 def main():

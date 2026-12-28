@@ -15,6 +15,7 @@ The pads (the default layout; the panel shows and changes it)
                         16  undo (Live's undo)
                         12  tempo back to what the first loop set
                         11  metronome on/off
+                        10  undo the first loop's tempo change (again: redo it)
                          9  stop all clips
   Pad Bank C: free. FirstLoop leaves these pads alone, so they reach Live
   as notes and play the selected track when it's armed (a drum rack or an
@@ -72,6 +73,29 @@ Loops (pads 16 and 14)
   loop is exactly 4 bars, the clip is fitted and keeps looping, and the bar
   grid is moved so bar 1 is where you closed it. If 4 bars gives a tempo
   outside 80-160 BPM, it counts 2 or 8 bars instead.
+  Tempo undo (bank B pad 10): if you play along with something that follows
+  Live's tempo (a sequenced sound, an arpeggiator, a synced delay), a first
+  loop counted as the wrong number of bars makes that run slower or faster
+  than you heard it. Pad 10 brings back the tempo from before the loop and
+  makes the loop the nearest whole number of bars at that tempo (the panel
+  shows both before you press). Played at 125 BPM for 11.6 s, say: 4 bars
+  at 82.5 BPM become 6 bars at 125. Press again to go back.
+  - The loop then plays a little faster or slower than you played it, as it
+    has to be whole bars; Live's status bar says how much. Usually 1-2%; at
+    worst (5.5 bars, say) about 10%, more for a loop of 1-3 bars.
+  - Everything made since the first loop is refitted too: layers, sections
+    and other session clips, MIDI and warped audio. Clips from before it
+    stay as they are, as does what's already in the arrangement, and
+    controller moves (pitch bend, mod wheel) recorded in a clip.
+  - A layer recorded with a tempo-synced sound after the first loop changes
+    speed, so press it before you add those.
+  - The loops play on from where they are, with one skip of up to half a
+    bar, so the first loop's start is on a bar line (unless "Move bar 1" is
+    off). Live launches them again on the next 1/16 to 1/4 line at least
+    0.12 s ahead, so it happens a moment after the press (checked in Live
+    by recording what comes out: no gap and no wrong notes). The clips'
+    start markers stay where they were launched until the clips stop.
+  - FirstLoop knows the old tempo until Live restarts.
   Later loops record on whichever track is selected in Live. The tempo stays
   put. They record until you press again; there are two ways to start one:
   - Loop (pad 16, middle pedal): recording starts on the next top of the
@@ -198,7 +222,7 @@ Install (once)
      other row using the MPD218.
   2. Restart Live after any change to the script. The status bar shows
      "FirstLoop: ready (A16 loop, A14 loop now, A15 redo, A13 save section,
-     A1-8 sections, B9, B11-16 helpers, left pedal loop now, middle pedal
+     A1-8 sections, B9-16 helpers, left pedal loop now, middle pedal
      loop)".
 
 Test it outside a jam first

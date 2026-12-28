@@ -254,7 +254,8 @@ const ROLES = [['loop', 'Loop (from the top)', '--loop'], ['loop_now', 'Loop now
                ['undo', 'Undo', '--help'], ['mute', 'Mute selected track', '--help'],
                ['prev_track', 'Select track to the left', '--help'], ['next_track', 'Select track to the right', '--help'],
                ['stop_clips', 'Stop all clips', '--help'], ['metronome', 'Metronome on/off', '--help'],
-               ['tempo_reset', "Back to the first loop's tempo", '--help'], '-',
+               ['tempo_reset', "Back to the first loop's tempo", '--help'],
+               ['tempo_undo', "Undo the first loop's tempo change", '--help'], '-',
                [null, 'Nothing', '--none']];
 const PEDALS = [['P1', 'Left'], ['P2', 'Middle'], ['P3', 'Right']];
 const PEDAL_ROLES = ROLES.filter(r => r === '-' || r[0] !== 'section');   // a pedal can't launch a section
@@ -331,6 +332,11 @@ function padView(key, pads, st) {
   if (role === 'tempo_reset') {
     const f = st && st.first_loop;
     return ['TEMPO RESET', f && f.tempo ? 'back to\n' + f.tempo.toFixed(2) + ' BPM' : 'back to the first\nloop’s tempo', 'helper'];
+  }
+  if (role === 'tempo_undo') {
+    const u = st && st.tempo_undo;
+    if (u) return ['TEMPO UNDO', u.tempo.toFixed(2) + ' BPM,\n' + u.bars + (u.bars === 1 ? ' bar' : ' bars'), 'helper'];
+    return ['TEMPO UNDO', st ? 'no tempo change\nto undo' : 'the first loop’s\ntempo change', 'helper'];
   }
   return [role, '', 'none'];
 }

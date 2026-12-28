@@ -44,6 +44,8 @@ PEDAL_TICK_MS = 10         # how often the Stream Deck Pedal and a take's start/
 TEMPO_HOLD_SECS = 0.3      # how long the tempo is put back after switching Arrangement Record off and on
 GRACE_BEATS = 1.0          # closing this soon after the end of a bar or loop ends it there
 IN_STEP_BEATS = 0.005      # a finished loop this close to where it was recorded is in step
+UNDO_LEAD_SECS = 0.12      # the tempo undo launches loops on a line this far ahead (0.08 s: Live played the old start)
+UNDO_CHECK_SECS = 0.35     # this long after, they should play where they belong (a move takes audio 0.25 s)
 JUMP_WAIT_TICKS = 10       # after moving a loop into step, wait this long before checking it again
 PREROLL_SECS = 0.3         # a MIDI loop that waits for the top starts this long before it, if no line fits
 PREROLL_MIN_SECS = 0.1     # it starts on a beat (or 1/8, 1/16) line at least this long before the top
@@ -67,6 +69,7 @@ QUANTIZATIONS = (('q_no_q', None), ('q_8_bars', 'b8'), ('q_4_bars', 'b4'), ('q_2
                  ('q_quarter_triplet', 2.0 / 3), ('q_eight', 0.5), ('q_eight_triplet', 1.0 / 3),
                  ('q_sixtenth', 0.25), ('q_sixtenth_triplet', 1.0 / 6), ('q_thirtytwoth', 0.125))
 JUMP_BEATS = 0.5           # the song position moving this much more or less than it plays is a jump
+SAME_TEMPO = 0.01          # BPM; tempos this close are the same
 RELAUNCH_OFF_BEATS = 0.05  # a relaunched loop further than this out of step is moved into step
 
 
@@ -84,6 +87,13 @@ class FirstLoop(ControlSurface):
         self._last_mode = 'top'  # how it started: 'top' (of the first loop) or 'now' (at the press)
         self._first = None     # (slot, clip) of the loop that set the tempo
         self._first_info = None  # its track name and bar count, for the panel
+        # the first loop's tempo and length (dicts of tempo, bars and beats):
+        # as it is now, and what the tempo undo pad changes to
+        self._fits = None
+        self._played_secs = 0.0  # how long the first loop was as played
+        self._older_clips = []   # clips from before it: their tempo is the old one
+        self._undoing = False    # the tempo undo waits for a launch line far enough ahead
+        self._refitted = []      # playing loops it launched again, still to check
         self._held_tempo = None  # (BPM, until): put back after Arrangement Record goes off and on
         # where each finished loop sits in time, so a relaunch starts in step:
         # dicts of slot, clip and, once measured, ref (a beat on FirstLoop's
@@ -121,7 +131,8 @@ class FirstLoop(ControlSurface):
                    'next_track': self._pressed(lambda: self._on_select(1)),
                    'stop_clips': self._pressed(self._on_stop_clips),
                    'metronome': self._pressed(self._on_metronome),
-                   'tempo_reset': self._pressed(self._on_tempo_reset)}
+                   'tempo_reset': self._pressed(self._on_tempo_reset),
+                   'tempo_undo': self._pressed(self._on_tempo_undo)}
         with self.component_guard():
             msg_type = MIDI_NOTE_TYPE if self._cfg['trigger_type'] == 'note' else MIDI_CC_TYPE
             self._buttons = []
@@ -265,6 +276,13 @@ class FirstLoop(ControlSurface):
             self.log_message(traceback.format_exc())
             self._markers = []
         try:
+            self._undo_tick()
+            self._refitted_tick()
+        except Exception as e:
+            self.log_message(traceback.format_exc())
+            self._say('error: %s (details in Log.txt)' % e)
+            self._undoing, self._refitted = False, []
+        try:
             self._phase_tick()
         except Exception:
             self.log_message(traceback.format_exc())
@@ -343,6 +361,8 @@ class FirstLoop(ControlSurface):
 
     def _phase_one(self, e, now, playing):
         slot, clip = e['slot'], e['clip']
+        if self._refitting(clip):
+            return                      # the tempo undo launched it, in step
         if playing and _attr(slot, 'is_triggered', False):
             if 'line' not in e:
                 e['line'] = self._launch_line(clip, now)
@@ -548,6 +568,7 @@ class FirstLoop(ControlSurface):
             'selected_track': _name(song.view.selected_track),
             'tempo': round(song.tempo, 2),
             'first_loop': dict(self._first_info) if self._first_info and self._first_exists() else None,
+            'tempo_undo': self._undo_fit(),
             'sections': [{'pad': p, 'name': _name(s) if s is not None else None}
                          for p, s in zip(self._section_pads, self._live_sections())],
             'selected_muted': _attr(song.view.selected_track, 'mute'),
@@ -675,11 +696,23 @@ class FirstLoop(ControlSurface):
                 return
             scene = new[0]
             sections[n - 1] = scene
+            self._copy_markers(list(song.scenes).index(scene))
             scene.name = 'Section %d' % n
             self._say('saved what is playing as section %d (pad %s)' % (n, self._section_pads[n - 1]))
         except Exception as e:
             self.log_message(traceback.format_exc())
             self._say('error: %s (details in Log.txt)' % e)
+
+    def _copy_markers(self, i):
+        # a loop whose start marker is still to go back was copied with it:
+        # the copy's goes back too, so the section starts from the loop's start
+        for m in list(self._markers):
+            for track in self.song().tracks:
+                slots = list(track.clip_slots)
+                if m['slot'] in slots and i < len(slots) and slots[i] != m['slot'] and slots[i].has_clip:
+                    clip = slots[i].clip
+                    if abs(clip.start_marker - m['clip'].start_marker) < 1e-6:
+                        self._markers.append(dict(m, slot=slots[i], clip=clip))
 
     def _section_launcher(self, n):
         def launch(value):
@@ -1320,6 +1353,8 @@ class FirstLoop(ControlSurface):
         # Live 12.4). So it waits until the clip has stopped, is launched
         # again, or has nothing to play for a moment.
         for m in list(self._markers):
+            if self._refitting(m['clip']):
+                continue
             clip = _attr(m['slot'], 'clip')
             if clip is None or clip != m['clip'] or _attr(clip, 'is_recording', False):
                 self._markers.remove(m)
@@ -1327,13 +1362,14 @@ class FirstLoop(ControlSurface):
             start = m['start']
             off = clip.start_marker - start
             if _attr(m['slot'], 'is_triggered', False):
-                if not self._cfg['relaunch_in_step']:   # else _phase_one sets it
+                if not (self._cfg['relaunch_in_step'] and any(e['slot'] == m['slot'] for e in self._phases)):
+                    # else _phase_one sets it
                     clip.start_marker = start
                 self._markers.remove(m)
             elif not clip.is_playing:
                 clip.start_marker = start
                 self._markers.remove(m)
-            else:
+            elif m['wait'] is not None:
                 m['wait'] -= 1
                 if m['wait'] <= 0:
                     m['wait'] = EARLY_TICKS // 4    # a quiet moment may be short
@@ -1509,6 +1545,212 @@ class FirstLoop(ControlSurface):
             return
         self._set_tempo(self._first_info['tempo'])
         self._say('tempo back to %.2f BPM' % self._first_info['tempo'])
+
+    # -------------------------------------------------------- tempo undo --
+    # The first loop is taken as so many bars, and that sets the tempo. If
+    # you played along with something that follows Live's tempo (a sequenced
+    # sound, an arpeggiator), that then runs at another speed than you heard.
+    # The tempo undo pad brings the old tempo back and makes the loop the
+    # nearest whole number of bars at that tempo. Everything made since the
+    # first loop is refitted with it, so it all still fits together; a second
+    # press goes back again.
+
+    def _note_fits(self, take, clip):
+        # the first loop is fitted: what it is now, and at the tempo from before
+        song = self.song()
+        bpb = self._beats_per_bar()
+        self._played_secs = take['loop_beats'] * 60.0 / song.tempo
+        bars = max(1, int(round(self._played_secs * take['tempo'] / 60.0 / bpb)))
+        self._fits = [{'tempo': song.tempo, 'bars': take['bars'], 'beats': take['loop_beats']},
+                      {'tempo': take['tempo'], 'bars': bars, 'beats': bars * bpb}]
+        self._older_clips = [s.clip for s in self._session_slots() if s.clip != clip]
+        self._refitted = []
+
+    def _session_slots(self):
+        return [slot for track in self.song().tracks for slot in track.clip_slots if slot.has_clip]
+
+    def _undo_fit(self):
+        # what the tempo undo pad would change to, or None
+        if not self._fits or not self._first_exists():
+            return None
+        now, other = self._fits
+        if now['bars'] == other['bars'] and abs(now['tempo'] - other['tempo']) < SAME_TEMPO:
+            return None
+        return {'tempo': round(other['tempo'], 2), 'bars': other['bars']}
+
+    def _on_tempo_undo(self):
+        if self._busy() or self._undoing or self._refitted:
+            return
+        if not (self._fits and self._first_exists()):
+            self._say('no first loop to undo the tempo of')
+            return
+        if self._undo_fit() is None:
+            self._say('the first loop didn\'t change the tempo')
+            return
+        self._undoing = True
+        self._undo_tick()
+
+    def _undo_tick(self):
+        # Changing a clip that plays is heard only some 0.3 s later, and a
+        # new loop length moves where it plays (seen in Live 12.4). Launched
+        # again on a line in the same tick, it starts there with all of it
+        # in place, so the loops go on from beat to beat. The line has to be
+        # a little ahead: just before one, wait until it has passed.
+        if not self._undoing:
+            return
+        if self._take is not None or not self._first_exists():
+            self._undoing = False
+            return
+        line = None
+        if self.song().is_playing:
+            line = self._undo_line()
+            if line is None:
+                return
+        self._undoing = False
+        self._undo_tempo(line)
+
+    def _undo_line(self):
+        # the nearest launch line far enough ahead: (quantization, beat)
+        now = self.song().current_song_time
+        soonest = now + UNDO_LEAD_SECS * max(f['tempo'] for f in self._fits) / 60.0
+        lines = [((math.floor(now / size + 1e-9) + 1) * size, name) for name, size in FINE_GRID]
+        lines = [x for x in lines if x[0] >= soonest]
+        return min(lines)[::-1] if lines else None
+
+    def _undo_tempo(self, line):
+        song = self.song()
+        old, new = self._fits
+        k = new['beats'] / old['beats']
+        now = song.current_song_time
+        slots = [s for s in self._session_slots()
+                 if not s.clip.is_recording and not any(_same(s.clip, c) for c in self._older_clips)]
+        # where each loop is, in beats from its start, before anything changes
+        into = [(s.clip, (s.clip.playing_position - s.clip.loop_start) % (s.clip.loop_end - s.clip.loop_start))
+                for s in slots if line and s.clip.is_playing and s.clip.looping and s.clip.loop_end > s.clip.loop_start]
+        due = dict((id(e), self._want(e, now) - e['loop_start']) for e in self._phases if 'ref' in e)
+        shift = self._shift_to_bar(into, k, now)
+
+        failed = 0
+        quantization = song.clip_trigger_quantization
+        try:
+            if line:
+                song.clip_trigger_quantization = getattr(Live.Song.Quantization, line[0])
+            for slot in slots:
+                try:
+                    beats = next((b for c, b in into if c == slot.clip), None)
+                    self._refit(slot, k, None if beats is None else beats * k + shift, now, line)
+                except Exception:
+                    failed += 1
+                    self.log_message(traceback.format_exc())
+        finally:
+            song.clip_trigger_quantization = quantization
+        self._set_tempo(new['tempo'])
+        for e in self._phases:          # so a relaunch still starts in step
+            if id(e) in due:
+                clip = e['clip']
+                e.update(loop_start=clip.loop_start, length=clip.loop_end - clip.loop_start, ref=now + self._shift)
+                e['pos'] = e['loop_start'] + (due[id(e)] * k + shift) % e['length']
+
+        self._fits = [new, old]
+        self._first_info.update(bars=new['bars'], tempo=round(new['tempo'], 2))
+        first = self._first[1]
+        if self._cfg['name_in_live'] and (_name(first) or '').startswith('>> first loop'):
+            self._mark_first(first, new['bars'])
+        text = 'tempo %.2f BPM, the first loop is %d bar%s now%s' % (
+            new['tempo'], new['bars'], 's' if new['bars'] != 1 else '', self._speed_text(new))
+        if failed:
+            text += '; %d clip%s could not be fitted (details in Log.txt)' % (failed, 's' if failed != 1 else '')
+        self._say(text + ' - press again for %.2f' % old['tempo'])
+
+    def _speed_text(self, fit):
+        # whole bars at the old tempo are seldom exactly as long as you played
+        off = (self._played_secs / (fit['beats'] * 60.0 / fit['tempo']) - 1.0) * 100.0
+        if abs(off) < 0.05:
+            return ''
+        return ', %.1f%% %s than you played it' % (abs(off), 'faster' if off > 0 else 'slower')
+
+    def _shift_to_bar(self, into, k, now):
+        # how far (up to half a bar) the refitted loops move so the first
+        # loop's start is on a bar line again; the longest loop playing says
+        # where, if the first one isn't
+        if not into or not self._cfg['align_grid']:
+            return 0.0
+        first = self._first[1]
+        beats = ([b for c, b in into if c == first]
+                 or [max(into, key=lambda x: x[0].loop_end - x[0].loop_start)[1]])[0]
+        bpb = self._beats_per_bar()
+        return (now - beats * k + bpb / 2.0) % bpb - bpb / 2.0
+
+    def _refit(self, slot, k, into, now, line):
+        # Everything in a clip to k times its beat, for a tempo k times as
+        # fast. One that plays (into: how far into its refitted loop it is
+        # now) is launched on the line, from where it is by then.
+        clip = slot.clip
+        waiting = [m for m in self._markers if m['clip'] == clip]
+        start = (waiting[0]['start'] if waiting else clip.start_marker) * k
+        play_at = start
+        if into is not None:
+            length = (clip.loop_end - clip.loop_start) * k
+            play_at = clip.loop_start * k + (into + line[1] - now) % length
+            if clip.end_marker < clip.loop_end * k:
+                clip.end_marker = clip.loop_end * k
+            clip.start_marker = play_at
+            slot.fire()
+            self._refitted.append({'clip': clip, 'into': into, 'beat': now, 'length': length, 'jumps': 0,
+                                   'check': line[1] + self._beats(UNDO_CHECK_SECS),
+                                   'until': line[1] + self._beats(5 * UNDO_CHECK_SECS)})
+        self._markers = [m for m in self._markers if m['clip'] != clip]
+        if abs(play_at - start) > 1e-6:
+            # it goes back once the clip stops: this far, doing it in a quiet
+            # moment put the loop beats out of step (seen in Live 12.4)
+            self._markers.append({'slot': slot, 'clip': clip, 'start': start, 'wait': None})
+        if clip.is_midi_clip:
+            notes = clip.get_notes_extended(0, 128, -10000.0, 100000.0)
+            if k > 1:
+                _scale_loop(clip, k, play_at)
+            for n in notes:
+                n.start_time = round(n.start_time * k, 9)
+                n.duration = n.duration * k
+            clip.apply_note_modifications(notes)
+            if k <= 1:
+                _scale_loop(clip, k, play_at)
+        elif clip.warping:              # an unwarped clip plays at its own speed anyway
+            before = _markers(clip)
+            real = before[:-1]          # the last is Live's shadow marker (see _scale_audio)
+            (b0, s0), (b1, s1) = real[0], (real if len(real) > 1 else before)[-1]
+            for beat, _ in (reversed(real) if k > 1 else real):
+                if abs(beat) > 1e-6:
+                    clip.move_warp_marker(beat, beat * (k - 1.0))
+            if len(real) < 2:           # nothing but the start: pin the end too
+                self._pin_marker(clip, (b0 * k, s0), (s1 - s0) / (b1 - b0) / k, clip.loop_end * k)
+            _scale_loop(clip, k, play_at)
+
+    def _refitting(self, clip):
+        return any(_same(r['clip'], clip) for r in self._refitted)
+
+    def _refitted_tick(self):
+        # Did Live start them all on the line? One that plays elsewhere is moved
+        if not self._refitted:
+            return
+        song = self.song()
+        now = song.current_song_time
+        left = []
+        for r in self._refitted:
+            clip = r['clip']
+            if not song.is_playing or now > r['until']:
+                continue
+            if now >= r['check'] and _attr(clip, 'is_playing', False):
+                length = r['length']
+                want = clip.loop_start + (r['into'] + now - r['beat']) % length
+                off = (want - clip.playing_position + length / 2.0) % length - length / 2.0
+                if abs(off) <= IN_STEP_BEATS or r['jumps'] >= 3:
+                    continue
+                clip.move_playing_pos(off)
+                r['jumps'] += 1
+                r['check'] = now + self._beats(UNDO_CHECK_SECS)
+                self.log_message('FirstLoop: moved a refitted loop %.3f beats into step' % off)
+            left.append(r)
+        self._refitted = left
 
     # ------------------------------------------------------------- knobs --
     def _knob_listener(self, key):
@@ -1708,6 +1950,7 @@ class FirstLoop(ControlSurface):
             self._remember(slot, first=True, delay=0.2)   # once Live plays it fitted
             self._first_info = {'track': _name(take['track']), 'bars': take['bars'],
                                 'tempo': round(song.tempo, 2)}
+            self._note_fits(take, clip)
             if self._cfg['name_in_live']:
                 self._mark_first(clip, take['bars'])
             self._say('%d-bar loop on "%s", %.2f BPM - redo pad to record it again'
@@ -1914,6 +2157,8 @@ def _join_seam(clip, start, length, window):
 
 def _quiet(clip, beats):
     # nothing sounds or starts in a playing MIDI clip for this many beats
+    if not clip.is_midi_clip:
+        return False
     start, length = clip.loop_start, clip.loop_end - clip.loop_start
     if beats >= length:
         return False
@@ -1938,6 +2183,24 @@ def _place_loop(clip, start, length, play_at):
     if play_at is not None:
         clip.start_marker = play_at
     clip.looping = True
+
+
+def _scale_loop(clip, k, start_marker):
+    # a clip's loop to k times its beat, in an order Live accepts: the ends
+    # move first if it grows, last if it shrinks
+    loop_start, loop_end = clip.loop_start * k, clip.loop_end * k
+    end = loop_end if clip.end_marker == loop_end else clip.end_marker * k     # _refit may have moved it already
+    values = [('end_marker', end), ('loop_end', loop_end), ('loop_start', loop_start), ('start_marker', start_marker)]
+    for name, beat in (values if k > 1 else values[::-1]):
+        if abs(getattr(clip, name) - beat) > 1e-9:
+            setattr(clip, name, round(beat, 9))
+
+
+def _same(a, b):
+    try:
+        return a == b
+    except Exception:       # one was deleted in Live meanwhile
+        return False
 
 
 def _name(obj):
